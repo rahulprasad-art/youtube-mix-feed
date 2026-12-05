@@ -5,6 +5,7 @@
   --mf-chip: rgba(0, 0, 0, 0.05);
   --mf-chip-hover: rgba(0, 0, 0, 0.1);
   --mf-thumb-bg: #e5e5e5;
+  --mf-toolbar-bg: #fff;
   box-sizing: border-box;
   min-width: 0;
   max-width: 100%;
@@ -18,24 +19,43 @@ html[dark] #mixfeed {
   --mf-chip: rgba(255, 255, 255, 0.1);
   --mf-chip-hover: rgba(255, 255, 255, 0.2);
   --mf-thumb-bg: #272727;
+  --mf-toolbar-bg: #0f0f0f;
 }
-#mixfeed .mf-head {
-  display: flex;
+#mixfeed > .mf-head {
+  display: flex !important;
+  visibility: visible !important;
+  opacity: 1 !important;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
+  box-sizing: border-box;
+  min-width: 0;
   margin-bottom: 16px;
+  padding: 8px 0;
+  position: sticky;
+  top: var(--ytd-masthead-height, 56px);
+  z-index: 5;
+  background: var(--mf-toolbar-bg);
 }
 #mixfeed h2 {
   font-size: 20px;
   font-weight: 700;
   margin: 0;
 }
-#mixfeed .mf-btn {
-  display: inline-flex;
+#mixfeed button.mf-btn {
+  /* Resist generic button rules from the host page, including during loading. */
+  appearance: none;
+  display: inline-flex !important;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  visibility: visible;
+  visibility: visible !important;
+  opacity: 1 !important;
+  min-height: 32px;
+  width: auto;
+  height: auto;
+  white-space: nowrap;
+  box-sizing: border-box;
   font: 500 14px "Roboto", "Arial", sans-serif;
   padding: 6px 14px;
   border: none;
@@ -120,11 +140,10 @@ html[dark] #mixfeed {
 }
 
 .mf-hidden-original { display: none !important; }
-#mixfeed .mf-head { flex-wrap: wrap; }
 #mixfeed .mf-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
 #mixfeed .mf-status { min-height: 20px; margin-bottom: 12px; }
 #mixfeed .mf-footer { display: flex; justify-content: center; margin-top: 24px; }
-#mixfeed button:disabled { opacity: .5; cursor: wait; }
+#mixfeed button.mf-btn:disabled { opacity: .6 !important; cursor: wait; }
 #mixfeed :focus-visible { outline: 2px solid #7764d8; outline-offset: 3px; }
 
 /* Keep loading placeholders the same size as the cards they replace. */
@@ -141,3 +160,10 @@ html[dark] #mixfeed {
 #mixfeed .mf-grid > .mf-skeleton .mf-line { height: 44px; margin-top: 12px; }
 #mixfeed .mf-grid > .mf-skeleton .mf-short { height: 40px; margin-top: 4px; }
 #mixfeed .mf-card .mf-sub:last-child:nth-child(3) { min-height: 40px; }
+
+/* Independent discovery navigation. Native buttons remain keyboard accessible. */
+#mixfeed > .mf-categories { display:flex !important; flex-wrap:wrap; gap:8px; margin:0 0 16px; padding:2px 2px 6px; min-width:0; }
+#mixfeed button.mf-category { appearance:none; display:inline-flex !important; align-items:center; justify-content:center; visibility:visible !important; opacity:1 !important; min-height:32px; max-width:100%; overflow-wrap:anywhere; border:0; border-radius:8px; padding:6px 12px; font:500 14px/20px Roboto,Arial,sans-serif; background:var(--mf-chip); color:var(--mf-text); cursor:pointer; }
+#mixfeed button.mf-category:hover { background:var(--mf-chip-hover); }
+#mixfeed button.mf-category[aria-pressed="true"] { background:var(--mf-text); color:var(--mf-toolbar-bg); }
+#mixfeed .mf-tag { max-width:calc(100% - 24px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }

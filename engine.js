@@ -1,7 +1,7 @@
 /* Pure feed selection helpers; shared by content script and tests. */
 (() => {
   'use strict';
-  const DEFAULTS = Object.freeze({enabled:false, total:24, subsPct:40, similarPct:35, randomPct:25, hideOriginal:false, useHistory:false});
+  const DEFAULTS = Object.freeze({enabled:false, total:24, subsPct:40, similarPct:35, randomPct:25, hideOriginal:false, useHistory:false, interests:[], customCategories:[], surprisePct:20});
   const KEYS = ['subs','similar','random'];
   const clamp = (v, min, max, fallback) => Number.isFinite(Number(v)) ? Math.min(max, Math.max(min, Math.round(Number(v)))) : fallback;
   function settings(raw = {}) {
@@ -9,7 +9,79 @@
     for (const k of ['subsPct','similarPct','randomPct']) s[k] = clamp(s[k],0,100,DEFAULTS[k]);
     s.total = clamp(s.total,8,48,24);
     for (const k of ['enabled','hideOriginal','useHistory']) s[k] = s[k] === true;
+    s.customCategories=customCategories(s.customCategories);
+    const allowed=[...BUILTIN_CATEGORIES,...s.customCategories];
+    s.interests=allowed.filter(k=>Array.isArray(s.interests)&&s.interests.includes(k));
+    s.surprisePct=clamp(s.surprisePct,0,100,20);
+    s.category=categoryName(s,s.category);
     return s;
+  }
+  const CATEGORY_TOPICS = Object.freeze({
+    Music:['indie pop official music video','alternative rock official music video','hip hop official audio','soul music official audio','electronic music official audio','acoustic song official music video','jazz song official audio','R&B official music video','world music official music video','independent artist lyric video','classical music official audio','folk song official music video','live acoustic song official video','pop official lyric video'],
+    Gaming:['indie game review','RPG games','retro gaming','game design','gaming documentary','strategy games','speedrun','game development','hidden game gems','cozy games'],
+    Technology:['open source software','computer hardware','robotics','software engineering','electronics repair','artificial intelligence','cybersecurity','mechanical keyboards','engineering','computer science'],
+    Science:['astronomy','physics explained','marine biology','geology','science experiment','space exploration','chemistry','scientific discoveries','ecology','mathematics'],
+    Movies:['film analysis','cinematography','film editing','movie retrospective','short film','animation filmmaking','behind the scenes cinema','independent cinema'],
+    Sports:['sports analysis','athlete interview','sports documentary','football tactics','basketball analysis','tennis technique','cycling racing','Olympic sports'],
+    Travel:['travel documentary','train journey','mountain hiking','local culture travel','hidden destinations','street food travel','urban exploration','national parks'],
+    History:['ancient civilizations','archaeology documentary','history mystery','medieval history','history of science','historical architecture','world history','historical artifacts'],
+    Fitness:['strength training','exercise science','mobility training','bodyweight workout','running technique','fitness documentary','resistance training','sports nutrition'],
+    Cooking:['home cooking','baking bread','street food','regional cuisine','cooking technique','vegetarian recipes','food science','traditional recipes'],
+    Art:['pottery','street photography','calligraphy','watercolor painting','origami','illustration','art history','sculpture'],
+    Finance:['economics explained','financial literacy','economic history','personal budgeting','business documentary','behavioral economics'],
+  });
+  const BUILTIN_CATEGORIES=Object.freeze(Object.keys(CATEGORY_TOPICS));
+  const MAX_CUSTOM=8;
+  const cleanLabel=v=>typeof v==='string'?v.trim().replace(/\s+/g,' '):'';
+  function customCategories(raw){
+    const seen=new Set(['all','discovery',...BUILTIN_CATEGORIES.map(x=>x.toLowerCase())]),out=[];
+    for(const value of Array.isArray(raw)?raw:[]){const v=cleanLabel(value),key=v.toLowerCase();if(!v||v.length>40||/[\u0000-\u001f\u007f]/.test(v)||seen.has(key))continue;seen.add(key);out.push(v);if(out.length===MAX_CUSTOM)break;}
+    return out;
+  }
+  function categories(raw){return ['All','Discovery',...BUILTIN_CATEGORIES,...customCategories(raw.customCategories)];}
+  function categoryName(raw,value){return categories(raw).includes(value)?value:'All';}
+  function categorySettings(raw,category='All'){
+    const s=settings(raw);s.category=categoryName(s,category);
+    if(s.category!=='All')Object.assign(s,{subsPct:0,similarPct:0,randomPct:100});
+    return s;
+  }
+  function discoveryScope(s){
+    if(s.category&&s.category!=='All')return 'random:category:'+encodeURIComponent(JSON.stringify(s.category==='Music'?'Music:songs-v1':s.category));
+    if(!s.interests?.length)return 'random';
+    return 'random:mix:'+encodeURIComponent(JSON.stringify([[...s.interests].sort(),s.surprisePct,...(s.interests.includes('Music')?['songs-v1']:[])]));
+  }
+  // Only the discovery pool is scoped. Subscriptions, related videos and history
+  // keep their original per-tab cache; no category can read another's random pool.
+  function scopedCache(cache,s){const key=k=>k==='random'?discoveryScope(s):k;return {get:k=>cache.get(key(k)),set:(k,v)=>cache.set(key(k),v),delete:k=>cache.delete(key(k))};}
+  const isRandomScope=k=>typeof k==='string'&&k.length<=8192&&/^random:(category|mix):[^\s]+$/.test(k);
+  function discoveryTopic(s,broad,history,rng=Math.random){
+    const category=s.category||'All';let choices;
+    if(category!=='All'&&category!=='Discovery')choices=(Object.hasOwn(CATEGORY_TOPICS,category)?CATEGORY_TOPICS[category]:null)||[category,category+' documentary',category+' tutorial',category+' interview',category+' history',category+' creative process',category+' beginner guide',category+' explained'];
+    else if(category==='All'&&s.interests.length&&rng()*100>=s.surprisePct){
+      const interest=s.interests[Math.floor(rng()*s.interests.length)];choices=(Object.hasOwn(CATEGORY_TOPICS,interest)?CATEGORY_TOPICS[interest]:null)||[interest,interest+' documentary',interest+' tutorial',interest+' interview',interest+' explained'];
+    }else{
+      const selected=new Set(s.interests.flatMap(k=>(Object.hasOwn(CATEGORY_TOPICS,k)?CATEGORY_TOPICS[k]:null)||[k]));
+      choices=category==='All'&&s.interests.length?broad.filter(t=>!selected.has(t)):broad;
+      if(!choices.length)choices=broad;
+    }
+    const unused=choices.filter(t=>!history.has(t));
+    if(!unused.length)for(const t of choices)history.delete(t);
+    const pool=unused.length?unused:choices,topic=pool[Math.floor(rng()*pool.length)];
+    history.add(topic);while(history.size>100)history.delete(history.values().next().value);
+    return topic;
+  }
+  // Conservative, metadata-only song recognition. Search rankings alone are
+  // not evidence that a result is a song. Prefer fewer cards over filler.
+  const isMusicQuery=topic=>CATEGORY_TOPICS.Music.includes(topic);
+  function isSong(v){
+    const title=String(v?.title||'').normalize('NFKC').toLowerCase();
+    const channel=String(v?.channel||'').normalize('NFKC').trim();
+    if(!title)return false;
+    if(/\b(?:reaction|reacts? to|review|explained|tutorial|lesson|music theory|behind the scenes|interview|podcast|documentary|breakdown|analysis|how to|making of|vlog|karaoke|instrumental backing track|type beat|full album|album stream|playlist|compilation|megamix|dj set|nonstop|hours? of|top \d+|best songs|greatest hits)\b/i.test(title))return false;
+    if(/\b(?:live stream|livestream|full concert|full show|mix of)\b/i.test(title))return false;
+    const parts=String(v?.duration||'').split(':');
+    if(parts.length>=2&&parts.every(x=>/^\d+$/.test(x))&&parts.reduce((n,x)=>n*60+Number(x),0)>20*60)return false;
+    return /\s[-–—]\s*topic$/i.test(channel)||/vevo$/i.test(channel)||/\b(?:official music video|official video|official audio|official lyric(?:s)? video|lyric(?:s)? video|music video|visualizer|visualiser|audio only|official visualizer)\b/i.test(title);
   }
   const weights = s => ({subs:s.subsPct, similar:s.similarPct, random:s.randomPct});
   function quotas(w, total) {
@@ -133,13 +205,13 @@
   const TTL=10*60*1000, EMPTY_TTL=60*1000, RECENT_TTL=60*60*1000;
   const STALE_TTL=30*60*1000;
   const VIEW_TTL=60*60*1000, MAX_VIEW=240;
-  const viewKey=raw=>{const s=settings(raw);return [s.subsPct,s.similarPct,s.randomPct,s.total,s.useHistory?1:0].join(':');};
+  const viewKey=raw=>{const s=settings(raw);const base=[s.subsPct,s.similarPct,s.randomPct,s.total,s.useHistory?1:0].join(':');const scope=discoveryScope(s);return scope==='random'?base:base+'|'+scope;};
   function cleanPosition(pos){
     const number=(x,max)=>Number.isFinite(x)?Math.max(-max,Math.min(max,x)):0;
     return {anchor:validId(pos?.anchor)?pos.anchor:'',offset:number(pos?.offset,10000),y:Math.max(0,number(pos?.y,10000000))};
   }
   function cleanView(raw,now=Date.now()){
-    if(!raw||typeof raw.id!=='string'||raw.id.length>80||!/^\d+:\d+:\d+:\d+:[01]$/.test(raw.key)||!Number.isFinite(raw.time)||raw.time>now||now-raw.time>=VIEW_TTL||!Array.isArray(raw.items))return null;
+    if(!raw||typeof raw.id!=='string'||raw.id.length>80||typeof raw.key!=='string'||raw.key.length>8300||!/^\d+:\d+:\d+:\d+:[01](?:\|random:(?:category|mix):[^\s]+)?$/.test(raw.key)||!Number.isFinite(raw.time)||raw.time>now||now-raw.time>=VIEW_TTL||!Array.isArray(raw.items))return null;
     const seen=new Set(),items=[];
     for(const v of raw.items){
       if(!validId(v?.id)||typeof v.title!=='string'||!v.title||!KEYS.includes(v.src)||seen.has(v.id))continue;
@@ -245,7 +317,7 @@
       }
       attempts[k]++;
       return get(k,async()=>{
-        if(k==='random')return pickN(await read('/results?search_query='+encodeURIComponent(discoveryQueries(1)[0]),60,'random'),24);
+        if(k==='random'){const query=discoveryQueries(1)[0],items=await read('/results?search_query='+encodeURIComponent(query),60,'random');return pickN(s.category==='Music'||isMusicQuery(query)?items.filter(isSong):items,24);}
         return readRelated(id);
       },append);
     }
@@ -269,7 +341,8 @@
   }
   function cleanState(raw={},now=Date.now(),useHistory=false){
     const cache={};
-    for(const k of CACHE_KEYS){
+    const scoped=Object.keys(raw.cache||{}).filter(k=>isRandomScope(k)&&cacheUsable(raw.cache[k],k,useHistory,now)).sort((a,b)=>(raw.cache[b]?.time||0)-(raw.cache[a]?.time||0)).slice(0,8);
+    for(const k of [...CACHE_KEYS,...scoped]){
       const entry=raw.cache?.[k];
       // Similar results may be derived from history. Purge on option changes
       // at the broker; never restore history IDs without opt-in.
@@ -287,7 +360,7 @@
     const recent=(Array.isArray(raw.recent)?raw.recent:[]).filter(pair=>Array.isArray(pair)&&validId(pair[0])&&Number.isFinite(pair[1])&&pair[1]<=now&&now-pair[1]<RECENT_TTL).sort((a,b)=>a[1]-b[1]).slice(-500);
     const strings=(a,n)=>Array.isArray(a)?[...new Set(a.filter(x=>typeof x==='string'&&x.length<=100))].slice(-n):[];
     const past=t=>Number.isFinite(t)&&t>=0&&t<=now?t:0;
-    return {cache,recent,view:cleanView(raw.view,now),topics:strings(raw.topics,100),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt),blockedUntil:Number.isFinite(raw.blockedUntil)&&raw.blockedUntil>now?Math.min(raw.blockedUntil,now+60000):0};
+    return {cache,recent,category:typeof raw.category==='string'&&raw.category.length<=40?raw.category:'All',view:cleanView(raw.view,now),topics:strings(raw.topics,100),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt),blockedUntil:Number.isFinite(raw.blockedUntil)&&raw.blockedUntil>now?Math.min(raw.blockedUntil,now+60000):0};
   }
   // New lockup renderers put duration in thumbnail badges rather than metadata.
   // Only inspect thumbnail badge objects, never titles or view counts.
@@ -324,7 +397,7 @@
     }
     throw new Error('YouTube page data unavailable');
   }
-  const api={progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,freshSubscriptions,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
+  const api={BUILTIN_CATEGORIES,MAX_CUSTOM,customCategories,categories,categoryName,categorySettings,discoveryScope,scopedCache,discoveryTopic,isMusicQuery,isSong,progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,freshSubscriptions,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else globalThis.MixFeedEngine=api;
 })();

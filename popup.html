@@ -11,5 +11,15 @@
 <p id="hint" class="hint" role="status">Weights are relative; actual counts depend on availability.</p>
 <label class="toggle"><input id="useHistory" type="checkbox"> Use recent YouTube watch history</label>
 <label class="toggle"><input id="hideOriginal" type="checkbox"> Hide original feed when mix loads</label>
-</fieldset><button type="button" id="reset">Reset feed settings</button><p id="status" role="status"></p>
+</fieldset>
+<details class="discovery-options"><summary>Discovery interests</summary>
+<p>Select topics for the Discovery portion of All. With none selected, discovery stays broad. Category chips always open a dedicated feed.</p>
+<div id="interest-list" class="interest-list"></div>
+<label for="customTopic">Add a custom category</label>
+<div class="custom-row"><input id="customTopic" type="text" maxlength="40" placeholder="e.g. Cars" autocomplete="off"><button id="addTopic" type="button">Add</button></div>
+<p>Up to 8 custom categories. Search terms are sent to YouTube; avoid sensitive personal information.</p>
+<label for="surprisePct">Unexpected discovery searches <output id="surpriseValue"></output></label>
+<div class="range"><input id="surprisePct" type="range" min="0" max="100" step="5"></div>
+<p>Approximate chance of a broad search rather than a selected topic, not a guaranteed percentage of videos.</p>
+</details><button type="button" id="reset">Reset feed settings</button><p id="status" role="status"></p>
 <script src="engine.js"></script><script src="popup.js"></script></body></html>
