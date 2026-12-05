@@ -1,0 +1,123 @@
+/* Theme colors set explicitly: YouTube's --yt-spec-* variables don't resolve here. */
+#mixfeed {
+  --mf-text: #0f0f0f;
+  --mf-text2: #606060;
+  --mf-chip: rgba(0, 0, 0, 0.05);
+  --mf-chip-hover: rgba(0, 0, 0, 0.1);
+  --mf-thumb-bg: #e5e5e5;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  margin: 24px 24px 32px;
+  font-family: "Roboto", "Arial", sans-serif;
+  color: var(--mf-text);
+}
+html[dark] #mixfeed {
+  --mf-text: #f1f1f1;
+  --mf-text2: #aaaaaa;
+  --mf-chip: rgba(255, 255, 255, 0.1);
+  --mf-chip-hover: rgba(255, 255, 255, 0.2);
+  --mf-thumb-bg: #272727;
+}
+#mixfeed .mf-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+#mixfeed h2 {
+  font-size: 20px;
+  font-weight: 700;
+  margin: 0;
+}
+#mixfeed .mf-btn {
+  font: 500 14px "Roboto", "Arial", sans-serif;
+  padding: 6px 14px;
+  border: none;
+  border-radius: 18px;
+  cursor: pointer;
+  background: var(--mf-chip);
+  color: inherit;
+}
+#mixfeed .mf-btn:hover {
+  background: var(--mf-chip-hover);
+}
+#mixfeed .mf-status {
+  font-size: 14px;
+  color: var(--mf-text2);
+}
+#mixfeed .mf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 28px 16px;
+}
+#mixfeed .mf-card {
+  min-width: 0;
+}
+#mixfeed .mf-card a {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+}
+#mixfeed .mf-thumb {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--mf-thumb-bg);
+}
+#mixfeed .mf-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+#mixfeed .mf-dur {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.8);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+}
+#mixfeed .mf-tag {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+#mixfeed .mf-subs { background: #cc0000; }
+#mixfeed .mf-similar { background: #065fd4; }
+#mixfeed .mf-random { background: #2e7d32; }
+#mixfeed .mf-title {
+  margin: 12px 0 4px;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 22px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--mf-text);
+}
+#mixfeed .mf-sub {
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--mf-text2);
+}
+
+.mf-hidden-original { display: none !important; }
+#mixfeed .mf-head { flex-wrap: wrap; }
+#mixfeed .mf-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
+#mixfeed .mf-status { min-height: 20px; margin-bottom: 12px; }
+#mixfeed .mf-footer { display: flex; justify-content: center; margin-top: 24px; }
+#mixfeed button:disabled { opacity: .5; cursor: wait; }
+#mixfeed :focus-visible { outline: 2px solid #7764d8; outline-offset: 3px; }

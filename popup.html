@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Mix Feed settings</title><link rel="stylesheet" href="popup.css"></head><body>
+<header><h1>Mix Feed</h1><p>Make your YouTube home yours.</p></header>
+<label class="toggle"><input id="enabled" type="checkbox"> Enable Mix Feed</label>
+<p class="notice">When enabled, Mix Feed makes additional requests to YouTube using your existing session, including subscriptions, related videos and discovery searches. Watch history is optional. No developer server or analytics. <a href="privacy.html" target="_blank" rel="noopener">Privacy details</a></p>
+<fieldset id="options"><legend>Feed balance</legend>
+<label for="subsPct">Subscriptions <output id="subsCount"></output></label><div class="range"><input id="subsPct" type="range" min="0" max="100"><output for="subsPct"></output></div>
+<label for="similarPct">Similar videos <output id="similarCount"></output></label><div class="range"><input id="similarPct" type="range" min="0" max="100"><output for="similarPct"></output></div>
+<label for="randomPct">Discovery <output id="randomCount"></output></label><div class="range"><input id="randomPct" type="range" min="0" max="100"><output for="randomPct"></output></div>
+<div class="balance" aria-hidden="true"><i id="subsBar"></i><i id="similarBar"></i><i id="randomBar"></i></div>
+<label for="total">Videos per batch</label><div class="range"><input id="total" type="range" min="8" max="48" step="4"><output for="total"></output></div>
+<p id="hint" class="hint" role="status">Weights are relative; actual counts depend on availability.</p>
+<label class="toggle"><input id="useHistory" type="checkbox"> Use recent YouTube watch history</label>
+<label class="toggle"><input id="hideOriginal" type="checkbox"> Hide original feed when mix loads</label>
+</fieldset><button type="button" id="reset">Reset feed settings</button><p id="status" role="status"></p>
+<script src="engine.js"></script><script src="popup.js"></script></body></html>
