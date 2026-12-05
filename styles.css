@@ -121,3 +121,11 @@ html[dark] #mixfeed {
 #mixfeed .mf-footer { display: flex; justify-content: center; margin-top: 24px; }
 #mixfeed button:disabled { opacity: .5; cursor: wait; }
 #mixfeed :focus-visible { outline: 2px solid #7764d8; outline-offset: 3px; }
+
+/* Keep loading placeholders the same size as the cards they replace. */
+#mixfeed .mf-skeleton { min-width: 0; pointer-events: none; }
+#mixfeed .mf-skeleton .mf-line { height: 14px; margin: 12px 0 0; width: 90%; border-radius: 5px; background: var(--mf-thumb-bg); }
+#mixfeed .mf-skeleton .mf-short { width: 55%; margin-top: 8px; }
+#mixfeed .mf-skeleton { animation: mf-pulse 1.6s ease-in-out infinite alternate; }
+@keyframes mf-pulse { from { opacity: .55; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { #mixfeed .mf-skeleton { animation: none; } }
