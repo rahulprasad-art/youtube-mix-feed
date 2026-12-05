@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mix Feed for YouTube",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Mix subscriptions, similar videos and discovery on your YouTube homepage. Choose the balance yourself.",
   "permissions": [
     "storage"
@@ -50,5 +50,12 @@
         ]
       }
     }
+  },
+  "background": {
+    "scripts": [
+      "engine.js",
+      "background.js"
+    ],
+    "persistent": false
   }
 }
