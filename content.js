@@ -5,14 +5,17 @@
   const {DEFAULTS, shuffle, validId, initialData, mix, settings: normalize} = E;
   const pickN = (arr,n) => shuffle(arr).slice(0,n);
   const text = t => t?.simpleText ?? t?.runs?.map(r=>r.text).join('') ?? '';
-  const HOME = 'ytd-browse[page-subtype="home"] ytd-rich-grid-renderer';
+  const HOME = 'ytd-browse[page-subtype="home"]:not([hidden]) ytd-rich-grid-renderer';
   const REFRESH_MS = 30000;
   const cache = new Map(), recent = new Map(), topicHistory = new Set(), seedHistory = new Set();
   let generation=0, controller=null, activeBox=null, original=null, refreshAt=0, displayed=new Set(), config=DEFAULTS;
   let busy=false, mountTimer=null, storageGeneration=0, blockedUntil=0, moreAt=0, navigating=false, frame=0, observing=false;
   const api=browser;
   const unknownAccount='unknown:'+crypto.randomUUID();
-  let view=null, visibleItems=[], lease=null, positionTimer=null, accountSignal=null, restoring=false, accountResetting=false,revalidating=false;
+  let view=null, visibleItems=[], lease=null, positionTimer=null, accountSignal=null, restoring=false, accountResetting=false;
+  let revalidationJob=null,unknownTimer=null,unknownSince=null;
+  const ACCOUNT_WAIT_MS=600;
+  let mountNotice=null,mountTiming=null,observedMasthead=null,needsInitialFill=false;
   // Never read cookies, email addresses, or account names. The visible avatar
   // URL is used only in this document; the broker receives a SHA-256 hint.
   function accountHint(){
@@ -30,8 +33,8 @@
   }
   async function resetAccount(){
     if(accountResetting)return;
-    const previous=lease;accountResetting=true;teardown();clearPrivate();
-    try{if(previous)await api.runtime.sendMessage({type:'reset',...previous,useHistory:config.useHistory});}catch{}
+    const previous=lease,next=accountHint();accountResetting=true;teardown(true);clearPrivate();
+    try{if(previous&&next!==unknownAccount)await api.runtime.sendMessage({type:'reset',...previous,useHistory:config.useHistory});}catch{}
     finally{accountResetting=false;accountSignal=accountHint();scheduleMount();}
   }
   function accountChanged(){
@@ -56,7 +59,7 @@
     try{
       const res=await api.runtime.sendMessage({type:'claim',owner,account,useHistory:config.useHistory});
       if(signal.aborted)return false;
-      if(res?.ok){restoreState(res.state);return true;}
+      if(res?.ok){if(res.transient){restoreState(snapshot());return false;}restoreState(res.state);return true;}
       if(res?.ok===false)return null;
     }catch{/* session storage unavailable; keep only this document's state */}
     if(!signal.aborted)restoreState(snapshot());return false;
@@ -92,30 +95,54 @@
     return el;
   }
   // At most two requests per document, including cancelled/overlapping fills.
-  const pageFetch=fetch.bind(window), limitRequest=E.createLimiter(2);
-  function fetchInitialData(path, signal, metrics) {
-    return limitRequest(async()=>{
-      if(signal.aborted)throw new Error('Cancelled');
-      if(Date.now()<blockedUntil)throw new Error('YouTube limited requests; try again later');
-      const aborter=new AbortController();
-      const abort=()=>aborter.abort(); signal.addEventListener('abort',abort,{once:true});
-      const timer=setTimeout(abort,12000), started=performance.now();
-      try {
-        const url=new URL(path,'https://www.youtube.com');
-        if(url.origin!=='https://www.youtube.com')throw new Error('Invalid origin');
-        metrics.requests++;
-        const res=await pageFetch(url.href,{credentials:'include',signal:aborter.signal,redirect:'error'});
-        if(!res.ok){
-          if((res.status===429||res.status===403)&&!signal.aborted)blockedUntil=Math.max(blockedUntil,Date.now()+60000);
-          throw new Error(`HTTP ${res.status}`);
+  const pageFetch=fetch.bind(window), limitRequest=E.createLimiter(2), dedupRequest=E.createDeduper();
+  const clock=()=>performance.now();
+  const round=n=>Math.round(n);
+  function newMetrics(mode){
+    const started=clock();
+    return {mode,started,requests:0,cacheHits:0,htmlChars:0,reportedResponseBytes:0,sizedResponses:0,parseMs:0,renderMs:0,firstCardsMs:null,completeFeedMs:null,mountMs:null,accountKeyMs:null,claimMs:null,sourceTimings:{},requestTimings:[],restoredView:false,revalidation:null};
+  }
+  function markSource(m,k,out,kind){
+    const t=clock()-m.started,entry=m.sourceTimings[k]||{firstReadyMs:null,lastSettledMs:null,updates:0};
+    if(out[k]?.length&&entry.firstReadyMs===null)entry.firstReadyMs=round(t);
+    Object.assign(entry,{lastSettledMs:round(t),updates:entry.updates+1,lastResult:kind,candidates:out[k]?.length||0});m.sourceTimings[k]=entry;
+  }
+  function report(m,elapsed,aborted){
+    const rows=m.requestTimings.map(({queuedAt,startedAt,bodyEnd,parseEnd,...rest})=>({...rest,queuedAtMs:round(queuedAt),startedAtMs:startedAt===null?null:round(startedAt),queueWaitMs:startedAt===null?null:round(startedAt-queuedAt),networkMs:bodyEnd===null?null:round(bodyEnd-startedAt),bodyEndMs:bodyEnd===null?null:round(bodyEnd),parseEndMs:parseEnd===null?null:round(parseEnd)}));
+    const active=m.requestTimings.filter(r=>r.bodyEnd!==null).map(r=>[r.startedAt,r.bodyEnd]);
+    const {started,requestTimings,revalidation,...values}=m;
+    return {...values,parseMs:round(m.parseMs),renderMs:round(m.renderMs),firstCardsMs:m.firstCardsMs===null?null:round(m.firstCardsMs),completeFeedMs:m.completeFeedMs===null?null:round(m.completeFeedMs),networkActiveMs:round(E.intervalUnion(active)),queueWaitTotalMs:rows.reduce((n,r)=>n+(r.queueWaitMs||0),0),requestTimings:rows,elapsedMs:round(elapsed),cancelled:aborted,...(revalidation?{revalidation}: {})};
+  }
+  function fetchInitialData(path, source, signal, metrics) {
+    return dedupRequest(signal,path,()=>{
+      const record={source,queuedAt:clock()-metrics.started,startedAt:null,bodyEnd:null,parseEnd:null,htmlChars:0,reportedResponseBytes:null,outcome:'queued'};
+      metrics.requestTimings.push(record);
+      return limitRequest(async()=>{
+        if(signal.aborted)throw new Error('Cancelled');
+        if(Date.now()<blockedUntil)throw new Error('YouTube limited requests; try again later');
+        const aborter=new AbortController();
+        const abort=()=>aborter.abort(); signal.addEventListener('abort',abort,{once:true});
+        const timer=setTimeout(abort,12000);
+        try {
+          const url=new URL(path,'https://www.youtube.com');
+          if(url.origin!=='https://www.youtube.com')throw new Error('Invalid origin');
+          metrics.requests++;record.startedAt=clock()-metrics.started;record.outcome='network';
+          const res=await pageFetch(url.href,{credentials:'include',signal:aborter.signal,redirect:'error'});
+          if(!res.ok){
+            if((res.status===429||res.status===403)&&!signal.aborted)blockedUntil=Math.max(blockedUntil,Date.now()+60000);
+            record.outcome='HTTP '+res.status;throw new Error(`HTTP ${res.status}`);
+          }
+          const length=res.headers.get('content-length');if(length!==null&&/^\d+$/.test(length)){record.reportedResponseBytes=Number(length);metrics.reportedResponseBytes+=Number(length);metrics.sizedResponses++;}
+          const html=await res.text();record.bodyEnd=clock()-metrics.started;record.htmlChars=html.length;metrics.htmlChars+=html.length;
+          if(html.length>15000000)throw new Error('Page too large');
+          const parsing=clock();
+          try{const data=initialData(html);record.outcome='ok';return data;}finally{record.parseEnd=clock()-metrics.started;metrics.parseMs+=clock()-parsing;}
+        } finally {
+          if(record.startedAt!==null&&record.bodyEnd===null)record.bodyEnd=clock()-metrics.started;
+          clearTimeout(timer);signal.removeEventListener('abort',abort);
         }
-        const length=res.headers.get('content-length');if(length!==null&&/^\d+$/.test(length)){metrics.reportedResponseBytes+=Number(length);metrics.sizedResponses++;}
-        const html=await res.text();metrics.htmlChars+=html.length;
-        if(html.length>15000000)throw new Error('Page too large');
-        const parsing=performance.now();
-        try{return initialData(html);}finally{metrics.parseMs+=performance.now()-parsing;}
-      } finally {metrics.requestMs+=performance.now()-started;clearTimeout(timer);signal.removeEventListener('abort',abort);}
-    },signal);
+      },signal).catch(err=>{if(!record.outcome.startsWith('HTTP '))record.outcome=signal.aborted?'cancelled':'error';throw err;});
+    });
   }
   // Turn one renderer object into {id, title, channel, meta, duration}, or null.
   // Handles the older *VideoRenderer shapes and the newer lockupViewModel shape.
@@ -185,10 +212,10 @@
   const neededSources=E.neededSources;
   const cachedSources=(s,allowStale=false)=>E.cachedSources(cache,s,allowStale);
   function limited(err){return /HTTP (429|403)|limited requests/.test(err?.message);}
-  function sources(s,signal,metrics,options){
-    const read=async(path,limit)=>{const data=await fetchInitialData(path,signal,metrics),t=performance.now();try{return collectVideos(data,limit);}finally{metrics.parseMs+=performance.now()-t;}};
-    const readRelated=async id=>{const data=await fetchInitialData('/watch?v='+encodeURIComponent(id),signal,metrics),t=performance.now();try{return collectVideos(data.contents?.twoColumnWatchNextResults?.secondaryResults,80).filter(v=>v.id!==id);}finally{metrics.parseMs+=performance.now()-t;}};
-    return E.acquireSources(s,{cache,recent,seedHistory,signal,metrics,read,readRelated,discoveryQueries,limited},options);
+  function sources(s,signal,metrics,options,onProgress){
+    const read=async(path,limit,source)=>{const data=await fetchInitialData(path,source,signal,metrics),t=clock();try{return collectVideos(data,limit);}finally{metrics.parseMs+=clock()-t;}};
+    const readRelated=async id=>{const data=await fetchInitialData('/watch?v='+encodeURIComponent(id),'similar',signal,metrics),t=clock();try{return collectVideos(data.contents?.twoColumnWatchNextResults?.secondaryResults,80).filter(v=>v.id!==id);}finally{metrics.parseMs+=clock()-t;}};
+    return E.acquireSources(s,{cache,recent,seedHistory,signal,metrics,read,readRelated,discoveryQueries,limited,onSource:(k,out,kind)=>{markSource(metrics,k,out,kind);onProgress?.(k,out,kind);}},options);
   }
   const LABELS = { subs: 'Subscribed', similar: 'Similar', random: 'Random' };
 
@@ -211,18 +238,20 @@
   function restoreOriginal(){if(original)original.classList.remove('mf-hidden-original');original=null;}
   function applyOriginal(box){
     const grid=document.querySelector(HOME);
-    const target=config.enabled&&config.hideOriginal&&grid&&box.querySelector('.mf-card')?grid:null;
+    const target=config.enabled&&config.hideOriginal&&grid&&box.isConnected&&box.querySelector('.mf-card')?grid:null;
     if(original!==target){restoreOriginal();original=target;}
     if(original&&!original.classList.contains('mf-hidden-original'))original.classList.add('mf-hidden-original');
   }
-  function invalidate(){generation++;controller?.abort();controller=null;busy=false;revalidating=false;lease=null;clearTimeout(positionTimer);positionTimer=null;restoring=false;}
+  function stopRevalidation(){revalidationJob?.controller.abort();revalidationJob=null;}
+  function clearAccountWait(){clearTimeout(unknownTimer);unknownTimer=null;unknownSince=null;}
+  function invalidate(){stopRevalidation();clearAccountWait();mountNotice=null;mountTiming=null;generation++;controller?.abort();controller=null;busy=false;lease=null;clearTimeout(positionTimer);positionTimer=null;restoring=false;}
   function capturePosition(){
     const anchor=[...(activeBox?.querySelectorAll('.mf-card')||[])].find(el=>el.getBoundingClientRect().bottom>64);
     return E.cleanPosition({anchor:anchor?.dataset.videoId,offset:anchor?.getBoundingClientRect().top,y:window.scrollY});
   }
   function savePosition(){
     clearTimeout(positionTimer);positionTimer=null;
-    if(restoring||(busy&&!revalidating)||!view||!activeBox||!visibleItems.length||!E.viewMatches(view,config)||location.pathname!=='/')return;
+    if(restoring||busy||!view||!activeBox||!visibleItems.length||!E.viewMatches(view,config)||location.pathname!=='/')return;
     const position=capturePosition();
     if(view.position.anchor===position.anchor&&Math.abs(view.position.offset-position.offset)<2&&Math.abs(view.position.y-position.y)<2)return;
     view={...view,position};
@@ -245,15 +274,39 @@
     }));
   }
   for(const name of ['wheel','touchstart','keydown','pointerdown'])window.addEventListener(name,()=>{restoring=false;},{passive:true,capture:true});
+  function placeholder(){return h('div',{class:'mf-skeleton','aria-hidden':'true'},h('div',{class:'mf-thumb'}),h('div',{class:'mf-line'}),h('div',{class:'mf-line mf-short'}));}
   function skeleton(grid,count){
     if(grid.querySelector('.mf-card'))return;
-    grid.replaceChildren(...Array.from({length:Math.min(count,12)},()=>h('div',{class:'mf-skeleton','aria-hidden':'true'},h('div',{class:'mf-thumb'}),h('div',{class:'mf-line'}),h('div',{class:'mf-line mf-short'}))));
+    grid.replaceChildren(...Array.from({length:Math.min(count,12)},placeholder));
+  }
+  function slotItems(slots){return slots.map(x=>x.item).filter(Boolean);}
+  function paintSlots(grid,slots,items,overflow=false){
+    const changed=E.placeSlots(slots,items,overflow);
+    for(const i of changed)grid.children[i]?.replaceWith(card(slots[i].item,i));
+    return changed.length;
+  }
+  function waitForMount(box,signal){
+    if(box.isConnected)return Promise.resolve(true);
+    return new Promise(resolve=>{
+      let timer;
+      const done=ok=>{clearTimeout(timer);signal.removeEventListener('abort',abort);if(mountNotice===notice)mountNotice=null;resolve(ok);};
+      const abort=()=>done(false),notice=()=>done(true);
+      mountNotice=notice;signal.addEventListener('abort',abort,{once:true});timer=setTimeout(abort,15000);
+      if(signal.aborted)abort();else if(box.isConnected)notice();
+    });
   }
   function clearSkeleton(grid){for(const node of grid.querySelectorAll('.mf-skeleton'))node.remove();}
   function feedStatus(items){const counts={subs:0,similar:0,random:0};for(const v of items)counts[v.src]++;return `${items.length} videos · ${counts.subs} subscribed · ${counts.similar} similar · ${counts.random} discovery`;}
   function renderView(grid,items){grid.replaceChildren(...items.map(card));visibleItems=[...items];displayed=new Set(items.map(v=>v.id));}
 
-  function teardown(){invalidate();restoreOriginal();activeBox?.remove();activeBox=null;displayed.clear();visibleItems=[];}
+  function teardown(keepShell=false){
+    invalidate();restoreOriginal();displayed.clear();visibleItems=[];
+    if(keepShell&&activeBox?.isConnected&&config.enabled&&!navigating&&location.pathname==='/'){
+      needsInitialFill=true;activeBox.querySelector('.mf-grid').replaceChildren();
+      activeBox.querySelector('.mf-status').textContent='Checking YouTube session…';
+      activeBox.setAttribute('aria-busy','true');controls(activeBox,true);
+    }else{activeBox?.remove();activeBox=null;needsInitialFill=false;}
+  }
   function remember(items){
     const now=Date.now(); for(const v of items){recent.delete(v.id);recent.set(v.id,now);}
     for(const [id,t] of recent)if(now-t>=E.RECENT_TTL)recent.delete(id);
@@ -264,31 +317,68 @@
     if(busy||!config.enabled||box!==activeBox||location.pathname!=='/'||accountChanged())return;
     const grid=box.querySelector('.mf-grid'), status=box.querySelector('.mf-status');
     const append=mode==='more', force=mode==='refresh';
-    const metrics={mode,requests:0,cacheHits:0,htmlChars:0,reportedResponseBytes:0,sizedResponses:0,parseMs:0,requestMs:0,renderMs:0,firstCardsMs:null};const started=performance.now();
-    const paint=fn=>{const t=performance.now();fn();metrics.renderMs+=performance.now()-t;if(metrics.firstCardsMs===null&&grid.querySelector('.mf-card'))metrics.firstCardsMs=performance.now()-started;};
-    savePosition();lease=null;
+    const metrics=newMetrics(mode),started=metrics.started;let foregroundEnd=null,slots=null,painted=false,requestRevalidation=false,subsSettled=false,pendingRandom=null;
+    const first=()=>{if(painted&&box.isConnected&&metrics.firstCardsMs===null&&grid.querySelector('.mf-card'))metrics.firstCardsMs=clock()-started;};
+    const paint=fn=>{const t=clock();fn();painted=true;metrics.renderMs+=clock()-t;first();};
+    const finishForeground=()=>{if(foregroundEnd===null)foregroundEnd=clock()-started;};
+    const complete=()=>{first();metrics.completeFeedMs??=metrics.firstCardsMs??clock()-started;finishForeground();};
+    stopRevalidation();savePosition();lease=null;
     const token=++generation, c=new AbortController(),owner=crypto.randomUUID();controller=c;busy=true;controls(box,true);
     status.textContent=append?'Loading more videos…':force?'Refreshing your mix…':'Loading your mix…';box.setAttribute('aria-busy','true');skeleton(grid,config.total);
     const s=config, hint=accountSignal, current=()=>token===generation&&!c.signal.aborted&&box===activeBox&&location.pathname==='/'&&hint===accountHint();
+    mountTiming=()=>{if(current()){metrics.mountMs??=round(clock()-started);first();}};
+    if(box.isConnected)mountTiming();
+    const mounted=async()=>{
+      if(!await waitForMount(box,c.signal)||!current()){
+        if(current()){grid.replaceChildren();status.textContent='Homepage not ready. Try Refresh when it loads.';restoreOriginal();}
+        return false;
+      }
+      mountTiming?.();return true;
+    };
+    const paintSource=(k,out)=>{
+      const items=E.progressivePick(out,s,k,slots,new Set([...recent].filter(([,t])=>Date.now()-t<E.RECENT_TTL).map(([id])=>id)));
+      if(!items.length)return;
+      paint(()=>paintSlots(grid,slots,items));
+      status.textContent=feedStatus(slotItems(slots))+' · Loading more sources…';
+    };
+    const progress=(k,out,kind)=>{
+      if(!slots||!current())return;
+      // Do not label a subscribed video as discovery just because search won the race.
+      if(k==='random'&&s.subsPct>0&&!subsSettled){if(kind!=='error')pendingRandom=out;return;}
+      if(k==='subs')subsSettled=true;
+      if(kind!=='error')paintSource(k,out);
+      if(k==='subs'&&pendingRandom){paintSource('random',pendingRandom);pendingRandom=null;}
+    };
     let claimed=false,account;
     const stale=()=>neededSources(s).some(k=>E.cacheUsable(cache.get(k),k,s.useHistory)&&!E.cacheFresh(cache.get(k)));
-    const revalidate=async()=>{
-      if(!stale()||Date.now()<blockedUntil)return;
-      revalidating=true;
-      const previousStatus=status.textContent;status.textContent=previousStatus+' · Updating cache…';
-      try{await sources(s,c.signal,metrics);if(current())await persistState();}
-      catch(err){if(current()&&limited(err))await persistState();}
-      finally{if(token===generation){revalidating=false;status.textContent=previousStatus;}}
+    // Schedule after the foreground finally releases controls. The new job has
+    // its own cancellation scope; a newer fill, navigation or consent change
+    // aborts it before it can commit stale session data or touch the UI.
+    const revalidate=()=>{requestRevalidation=true;};
+    const startRevalidation=()=>{
+      if(!current()||!stale()||Date.now()<blockedUntil)return;
+      const job={controller:new AbortController()};revalidationJob=job;
+      const signal=job.controller.signal,background=newMetrics('revalidation');
+      const valid=()=>revalidationJob===job&&!signal.aborted&&current();
+      const save=()=>valid()&&claimed?persist(owner,account,signal):Promise.resolve();
+      void (async()=>{
+        try{await sources(s,signal,background);await save();}
+        catch(err){if(valid()&&limited(err))await save();}
+        finally{
+          console.debug('[Mix Feed performance]',{...report(background,clock()-background.started,signal.aborted),parentMode:mode,offsetMs:round(background.started-started)});
+          if(revalidationJob===job)revalidationJob=null;
+        }
+      })();
     };
     const persistState=()=>claimed&&current()?persist(owner,account,c.signal):Promise.resolve();
     try{
-      account=await accountKey(hint);if(!current())return;
-      claimed=await claim(owner,account,c.signal);if(!current()||claimed===null)return;
+      const hashing=clock();account=await accountKey(hint);metrics.accountKeyMs=round(clock()-hashing);if(!current())return;
+      const claiming=clock();claimed=await claim(owner,account,c.signal);metrics.claimMs=round(clock()-claiming);if(!current()||claimed===null)return;
       lease=claimed?{owner,account}:null;
       if(mode==='initial'&&E.viewMatches(view,s)){
-        paint(()=>renderView(grid,view.items));status.textContent=feedStatus(view.items)+' · Restored';applyOriginal(box);
+        if(!await mounted())return;metrics.restoredView=true;paint(()=>renderView(grid,view.items));complete();status.textContent=feedStatus(view.items)+' · Restored';applyOriginal(box);
         restorePosition(box,view.position,token);
-        await revalidate();return;
+        revalidate();return;
       }
       if(append&&displayed.size>=E.MAX_VIEW){status.textContent='Feed limit reached. Shuffle or Refresh to start a new mix.';return;}
       if(mode==='settings'&&!E.viewMatches(view,s)){view=null;grid.replaceChildren();displayed.clear();visibleItems=[];restoreOriginal();skeleton(grid,s.total);await persistState();}
@@ -300,19 +390,23 @@
       if(mode==='initial'&&stale()&&!s.useHistory){
         const saved=mix(cachedSources(s,true),s,new Set(),new Set(recent.keys()));
         if(saved.items.length===s.total){
+          const pools=cachedSources(s,true);for(const k of neededSources(s))if(E.cacheUsable(cache.get(k),k,s.useHistory)){metrics.cacheHits++;markSource(metrics,k,pools,E.cacheFresh(cache.get(k))?'cache':'stale');}
           remember(saved.items);view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items:saved.items,position:{y:0}});
           await persistState();if(!current())return;
-          paint(()=>renderView(grid,view.items));status.textContent=feedStatus(view.items)+' · Cached';applyOriginal(box);
-          await revalidate();return;
+          if(!await mounted())return;paint(()=>renderView(grid,view.items));complete();status.textContent=feedStatus(view.items)+' · Cached';applyOriginal(box);
+          revalidate();return;
         }
       }
       if(mode==='shuffle'&&s.useHistory&&!E.cacheFresh(cache.get('history'))){status.textContent='Watch-history cache expired. Use Refresh to update it.';return;}
       const historyExpired=s.useHistory&&!E.cacheFresh(cache.get('history'));
-      const {out,warnings}=await sources(s,c.signal,metrics,{cachedOnly:mode==='shuffle'||(append&&!historyExpired),historyOnly:append&&historyExpired,excluded:append?displayed:new Set()});
+      if(mode==='initial'&&!s.useHistory&&!grid.querySelector('.mf-card')){
+        slots=E.progressiveSlots(s);grid.replaceChildren(...slots.map(placeholder));
+      }
+      const {out,warnings}=await sources(s,c.signal,metrics,{cachedOnly:mode==='shuffle'||(append&&!historyExpired),allowStale:mode==='shuffle'&&!s.useHistory,historyOnly:append&&historyExpired,excluded:append?displayed:new Set()},progress);
       if(!current())return;
       if(s.useHistory&&!E.cacheFresh(cache.get('history'))){status.textContent='Could not refresh watch history. Try Refresh or disable history in settings.';await persistState();return;}
       const excluded=append?displayed:new Set(), recentIds=new Set(recent.keys());
-      let result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false});
+      let result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false,locked:slots?slotItems(slots):[]});
       // Load more uses unused cached candidates first. Fetch at most two new
       // related pages and two discovery searches if the pool is too small.
       if(append&&result.items.length<s.total&&Date.now()>=blockedUntil&&Date.now()-moreAt>=REFRESH_MS){
@@ -329,28 +423,36 @@
       }
       // Prefer a complete mix when fresh candidates are insufficient, but
       // never repeat an already displayed card in the same feed.
-      if(result.items.length<s.total)result=mix(out,s,excluded,recentIds);
+      if(result.items.length<s.total)result=mix(out,s,excluded,recentIds,Math.random,{locked:slots?slotItems(slots):[]});
       if(!current())return;
       if(!result.items.length){
         if(!append&&!grid.querySelector('.mf-card')){grid.replaceChildren();displayed.clear();restoreOriginal();}
         status.textContent=append?'No more unique videos available. Try Refresh or Load more again in 30 seconds.':'No videos available. Try Refresh or change your sources.';
-        if(warnings.length)status.textContent+=' ('+warnings.join('; ')+')';await persistState();return;
+        if(warnings.length)status.textContent+=' ('+warnings.join('; ')+')';await persistState();if(mode==='shuffle'&&!s.useHistory)revalidate();return;
       }
+      if(!await mounted())return;
       const previous=append?visibleItems:[];
+      if(slots){paint(()=>{paintSlots(grid,slots,result.items,true);clearSkeleton(grid);});metrics.completeFeedMs=clock()-started;result.items=slotItems(slots);}
       const added=result.items.slice(0,E.MAX_VIEW-previous.length);
       if(!added.length){status.textContent='Feed limit reached. Shuffle or Refresh to start a new mix.';return;}
       remember(added);
       const position=capturePosition();
       view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items:[...previous,...added],position});
-      // Save the ordered view before showing it; subsequent position updates
-      // are small messages and cannot replace a newer snapshot.
+      // Save the final ordered view; progressive cards already on screen keep
+      // their positions. Subsequent position updates cannot replace a newer snapshot.
       await persistState();if(!current())return;
-      paint(()=>{if(append&&previous.length){clearSkeleton(grid);grid.append(...added.map(v=>card(v)));added.forEach(v=>displayed.add(v.id));visibleItems=[...view.items];}
+      paint(()=>{if(slots){visibleItems=[...view.items];displayed=new Set(visibleItems.map(v=>v.id));}
+      else if(append&&previous.length){clearSkeleton(grid);grid.append(...added.map(v=>card(v)));added.forEach(v=>displayed.add(v.id));visibleItems=[...view.items];}
       else renderView(grid,view.items);});
-      status.textContent=feedStatus(view.items)+(warnings.length?' · '+warnings.join('; '):'');
+      complete();status.textContent=feedStatus(view.items)+(warnings.length?' · '+warnings.join('; '):'');
       applyOriginal(box);savePosition();
+      if(mode==='shuffle'&&!s.useHistory)revalidate();
     }catch(err){
-      if(token!==generation)return;
+      if(token!==generation||!current())return;
+      if(slots&&slotItems(slots).length){
+        const items=slotItems(slots);remember(items);visibleItems=items;displayed=new Set(items.map(v=>v.id));
+        view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items,position:capturePosition()});
+      }
       const rateLimited=limited(err);
       if(rateLimited)blockedUntil=Math.max(blockedUntil,Date.now()+60000);
       await persistState();
@@ -359,39 +461,62 @@
       if(!grid.querySelector('.mf-card'))restoreOriginal();
     }finally{
       // Local aggregate diagnostics only; never log URLs, video IDs or account hints.
-      console.debug('[Mix Feed performance]',{...metrics,parseMs:Math.round(metrics.parseMs),requestMs:Math.round(metrics.requestMs),renderMs:Math.round(metrics.renderMs),firstCardsMs:metrics.firstCardsMs===null?null:Math.round(metrics.firstCardsMs),elapsedMs:Math.round(performance.now()-started),cancelled:c.signal.aborted});
-      if(token===generation){clearSkeleton(grid);busy=false;controller=null;box.setAttribute('aria-busy','false');controls(box,false);if(hint!==accountHint())void resetAccount();else if(!restoring)savePosition();}}
+      console.debug('[Mix Feed performance]',{...report(metrics,foregroundEnd??clock()-started,c.signal.aborted),operationMs:round(clock()-started)});
+      if(token===generation){mountTiming=null;clearSkeleton(grid);busy=false;controller=null;box.setAttribute('aria-busy','false');controls(box,false);if(hint!==accountHint())void resetAccount();else {if(!restoring)savePosition();if(requestRevalidation)startRevalidation();}}}
   }
   function mount(){
     if(navigating||location.pathname!=='/'||!config.enabled){teardown();return;}
     if(accountChanged())return;
     const grid=document.querySelector(HOME);
-    if(!grid||!grid.parentElement)return;
-    if(activeBox?.isConnected&&activeBox.parentElement===grid.parentElement){applyOriginal(activeBox);return;}
-    teardown();
-    const button=(label,mode)=>h('button',{class:'mf-btn',type:'button','data-action':mode,onclick:()=>fill(box,mode)},label);
-    const box=h('section',{id:'mixfeed','aria-label':'Mix Feed'},
-      h('div',{class:'mf-head'},h('h2',{},'Mix Feed'),button('Shuffle','shuffle'),button('Refresh','refresh'),h('button',{class:'mf-btn',type:'button',onclick:()=>saveSettings({enabled:false})},'Turn off')),
-      h('div',{class:'mf-status',role:'status','aria-live':'polite'}),h('div',{class:'mf-grid'}),
-      h('div',{class:'mf-footer'},button('Load more','more')));
-    activeBox=box;box.addEventListener('click',e=>{if(e.target.closest('.mf-card a'))savePosition();},true);grid.parentElement.insertBefore(box,grid);fill(box);
+    if(!activeBox){
+      // Mount the controls as soon as the homepage is ready, independently
+      // of the account check. No candidate data is exposed before claiming.
+      if(accountSignal===unknownAccount&&!grid?.parentElement)return;
+      const button=(label,mode)=>h('button',{class:'mf-btn',type:'button','data-action':mode,onclick:()=>fill(box,mode)},label);
+      const box=h('section',{id:'mixfeed','aria-label':'Mix Feed','aria-busy':'true'},
+        h('div',{class:'mf-head'},h('h2',{},'Mix Feed'),button('Shuffle','shuffle'),button('Refresh','refresh'),h('button',{class:'mf-btn',type:'button',onclick:()=>saveSettings({enabled:false})},'Turn off')),
+        h('div',{class:'mf-status',role:'status','aria-live':'polite'},'Checking YouTube session…'),h('div',{class:'mf-grid'}),
+        h('div',{class:'mf-footer'},button('Load more','more')));
+      activeBox=box;needsInitialFill=true;controls(box,true);skeleton(box.querySelector('.mf-grid'),config.total);
+      box.addEventListener('click',e=>{if(e.target.closest('.mf-card a'))savePosition();},true);
+    }
+    if(grid?.parentElement&&(!activeBox.isConnected||activeBox.parentElement!==grid.parentElement||grid.previousElementSibling!==activeBox)){
+      grid.parentElement.insertBefore(activeBox,grid);mountTiming?.();mountNotice?.();
+    }
+    if(activeBox.isConnected)applyOriginal(activeBox);
+    if(!needsInitialFill)return;
+    if(accountSignal===unknownAccount){
+      if(!grid?.parentElement)return;
+      if(document.querySelector('ytd-masthead')){
+        unknownSince??=clock();
+        const remaining=ACCOUNT_WAIT_MS-(clock()-unknownSince);
+        if(remaining>0){if(unknownTimer===null)unknownTimer=setTimeout(()=>{unknownTimer=null;scheduleMount();},remaining);return;}
+      }
+    }else clearAccountWait();
+    needsInitialFill=false;
+    // Recognized sessions may still acquire candidates before the grid exists.
+    fill(activeBox);
   }
   function scheduleMount(){if(mountTimer===null)mountTimer=setTimeout(()=>{mountTimer=null;mount();},0);}
   const observer=new MutationObserver(()=>{
     if(frame||navigating||!config.enabled||location.pathname!=='/')return;
     frame=requestAnimationFrame(()=>{
       frame=0;if(navigating||!config.enabled||location.pathname!=='/')return;
-      if(accountChanged())return;
+      observeMasthead();if(accountChanged())return;
       const grid=document.querySelector(HOME);
-      if(!grid){if(activeBox)teardown();return;}
-      if(!activeBox?.isConnected||activeBox.parentElement!==grid.parentElement||(config.hideOriginal&&original&&original!==grid))scheduleMount();
+      if(!grid){if(!activeBox&&accountSignal!==unknownAccount)scheduleMount();return;}
+      if(!activeBox?.isConnected||activeBox.parentElement!==grid.parentElement||grid.previousElementSibling!==activeBox||(config.hideOriginal&&original&&original!==grid))scheduleMount();
     });
   });
-  function stopObserver(){observer.disconnect();observing=false;if(frame)cancelAnimationFrame(frame);frame=0;clearTimeout(mountTimer);mountTimer=null;}
+  function stopObserver(){clearAccountWait();observer.disconnect();observedMasthead=null;observing=false;if(frame)cancelAnimationFrame(frame);frame=0;clearTimeout(mountTimer);mountTimer=null;}
+  function observeMasthead(){
+    const masthead=document.querySelector('ytd-masthead');
+    if(masthead&&masthead!==observedMasthead){observer.observe(masthead,{childList:true,subtree:true,attributes:true,attributeFilter:['src','href']});observedMasthead=masthead;}
+  }
   function startObserver(){
     if(observing||navigating||!config.enabled||location.pathname!=='/')return;
     observer.observe(document.querySelector('ytd-app')||document.documentElement,{childList:true,subtree:true});
-    const masthead=document.querySelector('ytd-masthead');if(masthead)observer.observe(masthead,{childList:true,subtree:true,attributes:true,attributeFilter:['src','href']});observing=true;
+    observeMasthead();observing=true;
   }
   // SPA transitions keep session data, but cancel pending work and remove UI.
   document.addEventListener('yt-navigate-start',()=>{savePosition();navigating=true;stopObserver();teardown();});
@@ -410,7 +535,7 @@
       config=next;
       if(!config.enabled){stopObserver();teardown();return;}
       startObserver();
-      if(activeBox){
+      if(activeBox&&!needsInitialFill){
         if(Object.keys(changes).every(k=>k==='hideOriginal'))applyOriginal(activeBox);
         else{invalidate();fill(activeBox,'settings');}
       }else scheduleMount();

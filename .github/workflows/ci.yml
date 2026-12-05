@@ -1,0 +1,30 @@
+name: Firefox extension checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Validate JavaScript syntax
+        run: for file in extension/*.js; do node --check "$file" || exit 1; done
+      - name: Run regression tests
+        run: node --test tests/*.test.js
+      - name: Validate manifest references
+        run: node tests/validate-manifest.js
+      - name: Firefox extension lint
+        run: npx --yes web-ext@10.6.0 lint --source-dir extension
+      - name: Build unsigned Firefox package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: npx --yes web-ext@10.6.0 build --source-dir extension --artifacts-dir web-ext-artifacts
+      - name: Store release package as workflow artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-extension
+          path: web-ext-artifacts/*.zip
+          if-no-files-found: error

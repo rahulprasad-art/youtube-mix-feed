@@ -1,0 +1,117 @@
+// A small DOM/network harness exercises the actual content-script orchestration.
+// This is not a browser integration test; Firefox/YouTube still need smoke tests.
+const test=require('node:test');const assert=require('node:assert/strict');const vm=require('node:vm');const fs=require('node:fs');const path=require('node:path');const {webcrypto}=require('node:crypto');
+const scripts=['engine.js','content.js'].map(f=>fs.readFileSync(path.join(__dirname,'../extension',f),'utf8'));
+const wait=async(pred)=>{for(let i=0;i<200;i++){if(pred())return;await new Promise(r=>setTimeout(r,5));}assert.fail('timed out waiting for fixture');};
+class FakeNode{
+  constructor(tag='text'){this.tag=tag;this.children=[];this.parentElement=null;this.attrs={};this.className='';this.listeners={};this.textContent='';this.root=false;this.dataset={};this.classList={contains:c=>this.className.split(' ').includes(c),add:c=>{if(!this.classList.contains(c))this.className+=' '+c;},remove:c=>{this.className=this.className.split(' ').filter(x=>x!==c).join(' ');}};}
+  get previousElementSibling(){const a=this.parentElement?.children;return a?.[a.indexOf(this)-1]||null;}
+  get isConnected(){return this.root||!!this.parentElement?.isConnected;}
+  append(...nodes){for(const node of nodes){node.remove();this.children.push(node);node.parentElement=this;}}
+  replaceChildren(...nodes){for(const n of this.children)n.parentElement=null;this.children=[];this.append(...nodes);}
+  insertBefore(node,ref){node.remove();const i=this.children.indexOf(ref);this.children.splice(i<0?this.children.length:i,0,node);node.parentElement=this;}
+  replaceWith(node){this.parentElement?.insertBefore(node,this);this.remove();}
+  remove(){if(this.parentElement){const a=this.parentElement.children,i=a.indexOf(this);if(i>=0)a.splice(i,1);this.parentElement=null;}}
+  setAttribute(k,v){this.attrs[k]=String(v);if(k.startsWith('data-'))this.dataset[k.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=String(v);}
+  getAttribute(k){return this.attrs[k]??null;}
+  addEventListener(k,fn){(this.listeners[k]??=[]).push(fn);}
+  emit(k,event={}){for(const fn of this.listeners[k]||[])fn(event);}
+  getBoundingClientRect(){return {top:100,bottom:400};}
+  match(sel){if(sel.startsWith('.'))return this.classList.contains(sel.slice(1));if(sel==='button[data-action]')return this.tag==='button'&&this.attrs['data-action'];if(sel.startsWith('#'))return this.attrs.id===sel.slice(1);return this.tag===sel;}
+  querySelectorAll(sel){const out=[];for(const c of this.children){if(c.match(sel))out.push(c);out.push(...c.querySelectorAll(sel));}return out;}
+  querySelector(sel){return this.querySelectorAll(sel)[0]||null;}
+}
+function harness({mount=false,holdRelated=false,useHistory=false,enabled=true,knownAccount=true,initialState={},holdSubs=false,overlap=false}={}){
+  const root=new FakeNode('html');root.root=true;const app=new FakeNode('ytd-app');root.append(app);const parent=new FakeNode('home-parent');app.append(parent);const grid=new FakeNode('grid');if(mount)parent.append(grid);
+  let observer,now=Date.now(),state=structuredClone(initialState),releaseRelated,relatedStarted=false,requests=[],logs=[],messages=[],releaseSubs;let gate=new Promise(r=>releaseRelated=r);const subsGate=new Promise(r=>releaseSubs=r);
+  const settings={enabled,useHistory};const win=new FakeNode('window');win.scrollY=0;win.scrollTo=()=>{};
+  const doc=new FakeNode('document');doc.documentElement=root;doc.hidden=false;doc.createElement=t=>new FakeNode(t);doc.createTextNode=t=>{const n=new FakeNode();n.textContent=t;return n;};
+  const masthead={querySelector:s=>s==='#avatar-btn img'||!knownAccount?null:{}};
+  doc.querySelector=s=>s==='ytd-app'?app:s==='ytd-masthead'?masthead:s.startsWith('ytd-browse')?(grid.isConnected?grid:null):root.querySelector(s);
+  const browser={storage:{local:{get:async defaults=>({...defaults,...settings}),set:async()=>{}},onChanged:{addListener:()=>{}}},runtime:{sendMessage:async msg=>{messages.push(msg);if(msg.account?.startsWith('unknown:'))return {ok:true,transient:true,state:{}};if(msg.type==='claim')return {ok:true,state:structuredClone(state)};if(msg.type==='save')state=structuredClone(msg.state);return {ok:true};}}};
+  const renderers=(start,count)=>Array.from({length:count},(_,i)=>({videoRenderer:{videoId:String(start+i).padStart(11,'0'),title:{simpleText:'Video '+(start+i)},ownerText:{simpleText:'Creator '+(start+i)}}}));
+  const fetch=async url=>{const u=new URL(url);requests.push(u.pathname);let data;
+    if(u.pathname==='/watch'){relatedStarted=true;if(holdRelated)await gate;data={contents:{twoColumnWatchNextResults:{secondaryResults:renderers(100,30)}}};}
+    else if(u.pathname==='/feed/subscriptions'){if(holdSubs)await subsGate;data={contents:renderers(1,40)};}
+    else if(u.pathname==='/feed/history')data={contents:renderers(900,40)};
+    else data={contents:renderers(overlap?1:200,40)};
+    const html='var ytInitialData = '+JSON.stringify(data)+';';return {ok:true,headers:{get:()=>null},text:async()=>html};
+  };
+  class DateMock extends Date{static now(){return now;}}
+  const location={pathname:'/'};
+  const ctx=vm.createContext({document:doc,window:win,Node:FakeNode,browser,location,crypto:webcrypto,Date:DateMock,URL,TextEncoder,AbortController,performance,fetch,console:{debug:(...args)=>logs.push(args[1])},setTimeout,clearTimeout,requestAnimationFrame:fn=>setTimeout(fn,0),cancelAnimationFrame:clearTimeout,MutationObserver:class{constructor(cb){observer=cb;}observe(){}disconnect(){}}});
+  for(const script of scripts)vm.runInContext(script,ctx);
+  return {requests,logs,messages,releaseRelated:()=>releaseRelated(),releaseSubs,holdRelated:()=>{holdRelated=true;relatedStarted=false;gate=new Promise(r=>releaseRelated=r);},recognize:()=>{knownAccount=true;observer();},relatedStarted:()=>relatedStarted,attach:()=>{parent.append(grid);observer();},moveGridBeforeBox:()=>{parent.insertBefore(grid,root.querySelector('#mixfeed'));observer();},isBoxBeforeGrid:()=>grid.previousElementSibling===root.querySelector('#mixfeed'),box:()=>root.querySelector('#mixfeed'),cards:()=>root.querySelectorAll('.mf-card'),state:()=>state,advance:ms=>{now+=ms;},close:()=>{location.pathname='/watch';doc.emit('yt-navigate-start');win.emit('pagehide');}};
+}
+test('content script fetches before grid mount and paints independent sources before related completes',async()=>{
+  const f=harness({holdRelated:true});try{
+    await wait(()=>f.relatedStarted());assert(!f.box());assert(f.requests.includes('/feed/subscriptions'));f.attach();
+    await wait(()=>f.cards().length>0);const early=f.cards().slice();assert(early.length<24);assert.equal(f.logs.length,0);
+    // Allow time for the measurement to distinguish partial and complete DOM insertion.
+    await new Promise(r=>setTimeout(r,15));f.releaseRelated();await wait(()=>f.logs.length===1);
+    const m=f.logs[0];assert.equal(f.cards().length,24);assert(early.every(c=>f.cards().includes(c)));assert.equal(new Set(f.cards().map(c=>c.dataset.videoId)).size,24);
+    assert(m.firstCardsMs<m.completeFeedMs);assert(m.mountMs<=m.firstCardsMs);assert(m.networkActiveMs<=m.elapsedMs+1);assert.equal(m.requests,3);assert.equal(m.requestTimings.length,3);assert(m.sourceTimings.subs.lastSettledMs<m.sourceTimings.similar.lastSettledMs);assert(m.requestTimings.every(r=>r.networkMs>=0&&r.queueWaitMs>=0));assert(!('requestMs' in m));
+    assert.equal(f.state().view.items.length,24);
+  }finally{f.releaseRelated();f.close();}
+});
+test('stale Shuffle paints cached cards and reports revalidation separately',async()=>{
+  const f=harness({mount:true});try{
+    await wait(()=>f.logs.length===1);f.advance(11*60*1000);const shuffle=f.box().querySelectorAll('button[data-action]').find(b=>b.attrs['data-action']==='shuffle');shuffle.emit('click');await wait(()=>f.logs.some(m=>m.mode==='revalidation'));
+    const m=f.logs.find(m=>m.mode==='shuffle'),bg=f.logs.find(m=>m.mode==='revalidation');assert.equal(m.requests,0);assert.equal(m.cacheHits,3);assert.equal(f.cards().length,24);assert(bg.requests>=3);assert.equal(bg.parentMode,'shuffle');assert.equal(m.firstCardsMs,m.completeFeedMs);assert.equal(m.sourceTimings.subs.lastResult,'stale');
+  }finally{f.close();}
+});
+test('history-enabled feed waits for the full selection before painting cards',async()=>{
+  const f=harness({mount:true,holdRelated:true,useHistory:true});try{
+    await wait(()=>f.relatedStarted());assert.equal(f.cards().length,0);f.releaseRelated();await wait(()=>f.logs.length===1);assert.equal(f.cards().length,24);assert(f.requests.includes('/feed/history'));
+  }finally{f.releaseRelated();f.close();}
+});
+
+test('early acquisition is cancelled on navigation and cannot mount stale cards',async()=>{
+  const f=harness({holdRelated:true});try{await wait(()=>f.relatedStarted());f.close();f.releaseRelated();await wait(()=>f.logs.length===1);assert.equal(f.cards().length,0);assert.equal(f.logs[0].cancelled,true);assert.equal(f.logs[0].firstCardsMs,null);assert.equal(f.state().view,undefined);}finally{f.releaseRelated();f.close();}
+});
+test('disabled or unidentified early startup sends no requests before eligibility',async()=>{
+  const disabled=harness({mount:true,enabled:false}),unknown=harness({knownAccount:false});try{await new Promise(r=>setTimeout(r,25));assert.equal(disabled.requests.length,0);assert.equal(unknown.requests.length,0);unknown.attach();await wait(()=>unknown.logs.length===1);assert.equal(unknown.cards().length,24);}finally{disabled.close();unknown.close();}
+});
+
+test('stale Shuffle releases controls while revalidation is pending and newer actions cancel old job',async()=>{
+  const f=harness({mount:true});try{
+    await wait(()=>f.logs.length===1);f.advance(11*60*1000);f.holdRelated();
+    const buttons=f.box().querySelectorAll('button[data-action]'),shuffle=buttons.find(b=>b.attrs['data-action']==='shuffle');
+    shuffle.emit('click');await wait(()=>f.relatedStarted());assert(f.logs.some(m=>m.mode==='shuffle'));assert(buttons.every(b=>!b.disabled));assert.equal(f.box().attrs['aria-busy'],'false');
+    shuffle.emit('click');await wait(()=>f.logs.filter(m=>m.mode==='shuffle').length===2);const newView=f.state().view.id;assert(buttons.every(b=>!b.disabled));
+    f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='revalidation'&&m.cancelled));await wait(()=>f.logs.some(m=>m.mode==='revalidation'&&!m.cancelled));assert.equal(f.state().view.id,newView);assert(buttons.every(b=>!b.disabled));
+  }finally{f.releaseRelated();f.close();}
+});
+test('delayed account marker restores known view without a transient claim or fetch',async()=>{
+  const first=harness({mount:true});let state;try{await wait(()=>first.logs.length===1);state=first.state();}finally{first.close();}
+  const f=harness({mount:true,knownAccount:false,initialState:state});try{
+    await new Promise(r=>setTimeout(r,25));assert.equal(f.messages.length,0);assert.equal(f.requests.length,0);f.recognize();await wait(()=>f.logs.length===1);
+    assert.equal(f.logs[0].restoredView,true);assert.equal(f.requests.length,0);assert.deepEqual(f.cards().map(c=>c.dataset.videoId),state.view.items.map(v=>v.id));
+  }finally{f.close();}
+});
+test('unrecognized fallback uses document memory and never persists a lease',async()=>{
+  const f=harness({mount:true,knownAccount:false});try{await wait(()=>f.logs.length===1);assert.equal(f.cards().length,24);assert(f.messages.every(m=>m.type==='claim'));assert.equal(f.state().view,undefined);const shuffle=f.box().querySelectorAll('button[data-action]').find(b=>b.attrs['data-action']==='shuffle');shuffle.emit('click');await wait(()=>f.logs.length===2);assert.equal(f.logs[1].requests,0);assert.equal(f.logs[1].cacheHits,3);assert(f.messages.every(m=>m.type==='claim'));}finally{f.close();}
+});
+test('discovery waits for pending subscriptions before painting overlapping IDs',async()=>{
+  const f=harness({mount:true,holdSubs:true,overlap:true});try{await wait(()=>f.requests.includes('/results'));await new Promise(r=>setTimeout(r,25));assert.equal(f.cards().length,0);f.releaseSubs();await wait(()=>f.logs.length===1);assert(f.cards().length>0);assert(f.state().view.items.every(v=>v.src!=='random'||Number(v.id)>40));}finally{f.releaseSubs();f.close();}
+});
+test('restored and cached initial loads release buttons during revalidation',async()=>{
+  const first=harness({mount:true});let state;try{await wait(()=>first.logs.length===1);state=first.state();}finally{first.close();}
+  for(const restored of [true,false]){
+    const old=structuredClone(state);for(const entry of Object.values(old.cache))entry.time-=11*60*1000;if(!restored)old.view=null;
+    const f=harness({mount:true,holdRelated:true,initialState:old});try{await wait(()=>f.relatedStarted());assert(f.logs.some(m=>m.mode==='initial'&&m.restoredView===restored));assert.equal(f.cards().length,24);assert(f.box().querySelectorAll('button[data-action]').every(b=>!b.disabled));
+      const saved=f.state().view.id;f.close();f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='revalidation'&&m.cancelled));assert.equal(f.state().view.id,saved);
+    }finally{f.releaseRelated();f.close();}
+  }
+});
+
+
+test('cold reload mounts the toolbar before a delayed account marker without reading saved data',async()=>{
+  const f=harness({mount:true,knownAccount:false,holdRelated:true});try{
+    await wait(()=>!!f.box());const box=f.box();const buttons=box.querySelectorAll('button');assert.equal(buttons.length,4);assert.equal(box.querySelectorAll('button[data-action]').length,3);assert(box.querySelectorAll('button[data-action]').every(b=>b.disabled));assert.equal(f.messages.length,0);assert.equal(f.requests.length,0);
+    f.recognize();await wait(()=>f.relatedStarted());assert.equal(f.box(),box);assert.equal(f.box().querySelectorAll('button').length,4);f.releaseRelated();await wait(()=>f.logs.length===1);assert(f.box().querySelectorAll('button[data-action]').every(b=>!b.disabled));
+  }finally{f.releaseRelated();f.close();}
+});
+test('toolbar reattaches before the grid when YouTube reorders siblings',async()=>{
+  const f=harness({mount:true});try{await wait(()=>f.logs.length===1);const box=f.box();f.moveGridBeforeBox();await wait(()=>f.isBoxBeforeGrid());assert.equal(f.box(),box);assert.equal(f.logs.length,1);assert.equal(f.cards().length,24);}finally{f.close();}
+});

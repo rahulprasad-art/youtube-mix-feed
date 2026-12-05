@@ -31,6 +31,11 @@ html[dark] #mixfeed {
   margin: 0;
 }
 #mixfeed .mf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  visibility: visible;
   font: 500 14px "Roboto", "Arial", sans-serif;
   padding: 6px 14px;
   border: none;
@@ -129,3 +134,10 @@ html[dark] #mixfeed {
 #mixfeed .mf-skeleton { animation: mf-pulse 1.6s ease-in-out infinite alternate; }
 @keyframes mf-pulse { from { opacity: .55; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { #mixfeed .mf-skeleton { animation: none; } }
+
+/* Keep partial-grid rows stable as placeholders become real cards. */
+#mixfeed .mf-grid > .mf-card, #mixfeed .mf-grid > .mf-skeleton { align-self: stretch; }
+#mixfeed .mf-grid > .mf-card .mf-title { min-height: 44px; }
+#mixfeed .mf-grid > .mf-skeleton .mf-line { height: 44px; margin-top: 12px; }
+#mixfeed .mf-grid > .mf-skeleton .mf-short { height: 40px; margin-top: 4px; }
+#mixfeed .mf-card .mf-sub:last-child:nth-child(3) { min-height: 40px; }

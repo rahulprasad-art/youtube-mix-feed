@@ -1,0 +1,330 @@
+/* Pure feed selection helpers; shared by content script and tests. */
+(() => {
+  'use strict';
+  const DEFAULTS = Object.freeze({enabled:false, total:24, subsPct:40, similarPct:35, randomPct:25, hideOriginal:false, useHistory:false});
+  const KEYS = ['subs','similar','random'];
+  const clamp = (v, min, max, fallback) => Number.isFinite(Number(v)) ? Math.min(max, Math.max(min, Math.round(Number(v)))) : fallback;
+  function settings(raw = {}) {
+    const s = {...DEFAULTS, ...raw};
+    for (const k of ['subsPct','similarPct','randomPct']) s[k] = clamp(s[k],0,100,DEFAULTS[k]);
+    s.total = clamp(s.total,8,48,24);
+    for (const k of ['enabled','hideOriginal','useHistory']) s[k] = s[k] === true;
+    return s;
+  }
+  const weights = s => ({subs:s.subsPct, similar:s.similarPct, random:s.randomPct});
+  function quotas(w, total) {
+    const sum = KEYS.reduce((n,k)=>n+w[k],0);
+    const out = Object.fromEntries(KEYS.map(k=>[k,sum ? Math.floor(total*w[k]/sum):0]));
+    if (!sum) return out;
+    const order = KEYS.filter(k=>w[k]>0).sort((a,b)=>(total*w[b]/sum-out[b])-(total*w[a]/sum-out[a]));
+    const left=total-KEYS.reduce((n,k)=>n+out[k],0);
+    for(let i=0;i<left;i++) out[order[i]]++;
+    return out;
+  }
+  function shuffle(arr, rng=Math.random) {
+    const a=[...arr];
+    for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]];}
+    return a;
+  }
+  const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id);
+  // Subscription pages are normally in newest-first order. Shuffle in small
+  // bands rather than randomizing a whole week of uploads.
+  function freshSubscriptions(list,rng=Math.random){
+    const out=[];
+    for(let i=0;i<list.length;i+=10)out.push(...shuffle(list.slice(i,i+10),rng));
+    return out;
+  }
+  function mix(src, raw, excluded=new Set(), recent=new Set(), rng=Math.random, {allowRecent=true,locked=[],limit,channelSeed=[]}={}) {
+    const s=settings(raw);if(Number.isInteger(limit)&&limit>0)s.total=Math.min(s.total,limit);
+    const w=weights(s), target=quotas(w,s.total);
+    const blocked=new Set([...excluded,...(src.history||[]).map(v=>v.id)]);
+    const used=new Set(blocked), channels=new Map(), result=[], counts={subs:0,similar:0,random:0};
+    for(const v of channelSeed)if(v.channel)channels.set(v.channel,(channels.get(v.channel)||0)+1);
+    // Already displayed progressive cards are immutable; fill only the remaining quota.
+    for(const v of locked){
+      if(result.length>=s.total||!KEYS.includes(v.src)||!w[v.src]||!validId(v.id)||!v.title||used.has(v.id))continue;
+      used.add(v.id);result.push(v);counts[v.src]++;
+      if(v.channel)channels.set(v.channel,(channels.get(v.channel)||0)+1);
+    }
+    const subIds=new Set((src.subs||[]).map(v=>v.id));
+    const similarIds=new Set((src.similar||[]).map(v=>v.id));
+    const pools=Object.fromEntries(KEYS.map(k=>{
+      const seen=new Set();
+      const list=(src[k]||[]).filter(v=>{
+        if(!validId(v.id)||!v.title||seen.has(v.id)||blocked.has(v.id))return false;
+        if(k!=='subs' && w.subs>0 && subIds.has(v.id))return false;
+        if(k==='random' && w.similar>0 && similarIds.has(v.id))return false;
+        seen.add(v.id);return true;
+      });
+      return [k,k==='subs'?freshSubscriptions(list,rng):shuffle(list,rng)];
+    }));
+    function take(k, allowRecent, cap) {
+      const p=pools[k];
+      const i=p.findIndex(v=>!used.has(v.id)&&(allowRecent||!recent.has(v.id))&&(!v.channel||(channels.get(v.channel)||0)<cap));
+      if(i<0)return false;
+      const [v]=p.splice(i,1); used.add(v.id); counts[k]++;
+      if(v.channel)channels.set(v.channel,(channels.get(v.channel)||0)+1);
+      result.push({...v,src:k});return true;
+    }
+    // Exhaust fresh candidates (including alternate enabled sources) before
+    // repeating recommendations. Quotas are targets, not a reason to repeat.
+    for(const repeat of allowRecent?[false,true]:[false]) {
+      for(const cap of [2,Infinity])
+        for(const k of KEYS)while(result.length<s.total&&counts[k]<target[k]&&take(k,repeat,cap)){}
+      for(const cap of [2,Infinity])while(result.length<s.total){
+        const order=KEYS.filter(k=>w[k]>0).sort((a,b)=>counts[a]/w[a]-counts[b]/w[b]);
+        if(!order.some(k=>take(k,repeat,cap)))break;
+      }
+    }
+    return {items:shuffle(result,rng),counts,target};
+  }
+  // Reserve slots once; never replace a card the user can already see.
+  function progressiveSlots(raw,rng=Math.random){
+    const s=settings(raw),q=quotas(weights(s),s.total);
+    return shuffle(KEYS.flatMap(k=>Array.from({length:q[k]},()=>({source:k,item:null}))),rng);
+  }
+  function placeSlots(slots,items,overflow=false){
+    const used=new Set(slots.filter(x=>x.item).map(x=>x.item.id)),added=[];
+    function pass(allowOverflow){
+      for(const v of items){
+        if(used.has(v.id))continue;
+        let i=slots.findIndex(x=>!x.item&&x.source===v.src);
+        if(i<0&&allowOverflow)i=slots.findIndex(x=>!x.item);
+        if(i<0)continue;
+        slots[i].item=v;used.add(v.id);added.push(i);
+      }
+    }
+    pass(false);if(overflow)pass(true);return added;
+  }
+  function progressivePick(out,raw,key,slots,recent,rng=Math.random){
+    const s=settings(raw);
+    // History-enabled loads are deliberately not progressive: wait until the
+    // opted-in history filter has been successfully refreshed.
+    if(s.useHistory||!KEYS.includes(key))return [];
+    const count=slots.filter(x=>x.source===key&&!x.item).length;
+    if(!count)return [];
+    const locked=slots.map(x=>x.item).filter(Boolean);
+    const blocked=new Set(locked.map(v=>v.id));
+    const earlier=KEYS.slice(0,KEYS.indexOf(key));
+    for(const k of earlier)if(weights(s)[k])for(const v of out[k]||[])blocked.add(v.id);
+    // Reuse the normal channel cap, freshness ordering and history exclusion.
+    const solo={...s,subsPct:key==='subs'?100:0,similarPct:key==='similar'?100:0,randomPct:key==='random'?100:0};
+    return mix(out,solo,blocked,recent,rng,{allowRecent:false,limit:count,channelSeed:locked}).items;
+  }
+  // Coalesce identical requests only within the same cancellation/privacy scope.
+  function createDeduper(){
+    const scopes=new WeakMap();
+    return (signal,key,fn)=>{
+      if(signal.aborted)return Promise.reject(new Error('Cancelled'));
+      let pending=scopes.get(signal);if(!pending){pending=new Map();scopes.set(signal,pending);}
+      if(pending.has(key))return pending.get(key);
+      const work=Promise.resolve().then(()=>{if(signal.aborted)throw new Error('Cancelled');return fn();});
+      pending.set(key,work);
+      const clear=()=>{if(pending.get(key)===work)pending.delete(key);};work.then(clear,clear);
+      return work;
+    };
+  }
+  function intervalUnion(intervals){
+    const sorted=intervals.filter(([a,b])=>Number.isFinite(a)&&Number.isFinite(b)&&b>=a).sort((a,b)=>a[0]-b[0]);
+    let total=0,end=-Infinity;
+    for(const [a,b] of sorted){total+=Math.max(0,b-Math.max(a,end));end=Math.max(end,b);}
+    return total;
+  }
+  const TTL=10*60*1000, EMPTY_TTL=60*1000, RECENT_TTL=60*60*1000;
+  const STALE_TTL=30*60*1000;
+  const VIEW_TTL=60*60*1000, MAX_VIEW=240;
+  const viewKey=raw=>{const s=settings(raw);return [s.subsPct,s.similarPct,s.randomPct,s.total,s.useHistory?1:0].join(':');};
+  function cleanPosition(pos){
+    const number=(x,max)=>Number.isFinite(x)?Math.max(-max,Math.min(max,x)):0;
+    return {anchor:validId(pos?.anchor)?pos.anchor:'',offset:number(pos?.offset,10000),y:Math.max(0,number(pos?.y,10000000))};
+  }
+  function cleanView(raw,now=Date.now()){
+    if(!raw||typeof raw.id!=='string'||raw.id.length>80||!/^\d+:\d+:\d+:\d+:[01]$/.test(raw.key)||!Number.isFinite(raw.time)||raw.time>now||now-raw.time>=VIEW_TTL||!Array.isArray(raw.items))return null;
+    const seen=new Set(),items=[];
+    for(const v of raw.items){
+      if(!validId(v?.id)||typeof v.title!=='string'||!v.title||!KEYS.includes(v.src)||seen.has(v.id))continue;
+      seen.add(v.id);
+      const field=(k,n)=>typeof v[k]==='string'?v[k].slice(0,n):'';
+      items.push({id:v.id,title:field('title',300),channel:field('channel',200),meta:field('meta',200),duration:field('duration',32),src:v.src});
+      if(items.length>=MAX_VIEW)break;
+    }
+    if(!items.length)return null;
+    const position=cleanPosition(raw.position);
+    if(!seen.has(position.anchor))position.anchor='';
+    return {id:raw.id,key:raw.key,time:raw.time,items,position};
+  }
+  function viewMatches(view,s,now=Date.now()){
+    return !!s.enabled&&!!view&&view.key===viewKey(s)&&!!cleanView(view,now);
+  }
+  const validAccountKey=k=>typeof k==='string'&&/^(guest|avatar:[a-f0-9]{64}|unknown:[a-f0-9-]{36})$/.test(k);
+  // A local, best-effort account hint. Strip only Google's image size suffix.
+  function avatarHint(src){
+    try{const u=new URL(src);if(u.protocol!=='https:'||!/(^|\.)googleusercontent\.com$|(^|\.)ggpht\.com$/.test(u.hostname))return '';if(!/^\/(?:a|a-|ytc|yti)\//.test(u.pathname))return '';return u.origin+u.pathname.replace(/=s\d+[^/]*$/,'');}catch{return '';}
+  }
+  const CACHE_KEYS=['subs','history','similar','random'];
+  function cacheFresh(entry,now=Date.now()){
+    return !!entry&&Array.isArray(entry.items)&&Number.isFinite(entry.time)&&entry.time<=now&&now-entry.time<(entry.items.length?TTL:EMPTY_TTL);
+  }
+  // Stale data is allowed only for non-history sessions and nonempty pools.
+  function cacheUsable(entry,key,useHistory,now=Date.now()){
+    return cacheFresh(entry,now)||(!useHistory&&key!=='history'&&entry?.items?.length>0&&Array.isArray(entry.items)&&Number.isFinite(entry.time)&&entry.time<=now&&now-entry.time<STALE_TTL);
+  }
+  // Count fresh, unique candidates, preserving the mixer's source precedence.
+  function needsMore(src,s,key,excluded=new Set(),recent=new Set()){
+    const w=weights(s),target=quotas(w,s.total)[key];
+    if(!w[key])return false;
+    const blocked=new Set([...excluded,...recent,...(src.history||[]).map(v=>v.id)]);
+    if(key!=='subs'&&w.subs>0)for(const v of src.subs||[])blocked.add(v.id);
+    if(key==='random'&&w.similar>0)for(const v of src.similar||[])blocked.add(v.id);
+    const available=(src[key]||[]).filter(v=>validId(v.id)&&v.title&&!blocked.has(v.id));
+    const unique=new Map(available.map(v=>[v.id,v]));
+    const channels=new Set([...unique.values()].map(v=>v.channel).filter(Boolean));
+    // Avoid unnecessary extra requests for a tiny quota, but prefer several creators.
+    return unique.size<target||channels.size<Math.min(3,target);
+  }
+  // One limiter per content document, shared across overlapping generations.
+  function createLimiter(max=2){
+    let running=0;const queue=[];
+    function pump(){while(running<max&&queue.length){
+      const job=queue.shift();if(job.signal?.aborted){job.reject(new Error('Cancelled'));continue;}
+      running++;Promise.resolve().then(()=>{if(job.signal?.aborted)throw new Error('Cancelled');return job.fn();}).then(job.resolve,job.reject).finally(()=>{running--;pump();});
+    }}
+    return (fn,signal)=>new Promise((resolve,reject)=>{queue.push({fn,signal,resolve,reject});pump();});
+  }
+  function neededSources(s){
+    return ['subs','history','similar','random'].filter(k=>k==='subs'?s.subsPct>0||s.similarPct>0:k==='history'?s.useHistory&&(s.subsPct+s.similarPct+s.randomPct)>0:k==='similar'?s.similarPct>0:s.randomPct>0);
+  }
+  function cachedSources(cache,s,allowStale=false){
+    const out={subs:[],history:[],similar:[],random:[]};
+    for(const k of neededSources(s))if(allowStale?cacheUsable(cache.get(k),k,s.useHistory):cacheFresh(cache.get(k)))out[k]=cache.get(k).items;
+    return out;
+  }
+  async function settle(tasks){
+    const results=await Promise.allSettled(tasks);
+    const failure=results.find(r=>r.status==='rejected');if(failure)throw failure.reason;
+  }
+  const pickN=(arr,n)=>shuffle(arr).slice(0,n);
+  async function acquireSources(s,{cache,recent,seedHistory,signal,metrics,read,readRelated,discoveryQueries,limited,onSource=()=>{}}, {cachedOnly=false,allowStale=false,extend=false,targets=[],historyOnly=false,excluded=new Set()}={}) {
+    const out=cachedSources(cache,s,cachedOnly&&allowStale), warnings=[],needed=neededSources(s), attempts={similar:0,random:0};
+    const failed=new Set();
+    const recentIds=new Set([...recent].filter(([,t])=>Date.now()-t<RECENT_TTL).map(([id])=>id));
+    for(const k of needed){
+      const fresh=cacheFresh(cache.get(k)),usable=cachedOnly&&allowStale&&cacheUsable(cache.get(k),k,s.useHistory);
+      if(fresh||usable){metrics.cacheHits++;onSource(k,out,fresh?'cache':'stale');}
+    }
+    if(cachedOnly){for(const k of needed)if(!(allowStale?cacheUsable(cache.get(k),k,s.useHistory):cacheFresh(cache.get(k))))warnings.push(k+' not cached');return {out,warnings};}
+    const wanted=k=>needed.includes(k)&&(!historyOnly||k==='history')&&(!extend||targets.includes(k)||(k==='subs'&&targets.includes('similar'))||(k==='history'&&targets.length>0));
+    function merge(k,items,append){
+      const old=append?out[k]:[],seen=new Set(),merged=[];
+      for(const v of [...old.filter(v=>!excluded.has(v.id)),...items,...old])if(!seen.has(v.id)){seen.add(v.id);merged.push(v);}
+      out[k]=merged.slice(0,k==='history'?40:160);
+      cache.set(k,{items:out[k],time:append&&old.length?cache.get(k).time:Date.now()});
+    }
+    async function get(k,fn,append=false){
+      if(signal.aborted)throw new Error('Cancelled');
+      let items;
+      try{items=await fn();if(signal.aborted)throw new Error('Cancelled');}
+      catch(err){if(!signal.aborted)onSource(k,out,'error');if(signal.aborted||limited(err))throw err;warnings.push(k+' unavailable');failed.add(k);return false;}
+      merge(k,items,append);onSource(k,out,'network');return true;
+    }
+    async function base(k,path,limit){if(wanted(k)&&!cacheFresh(cache.get(k)))await get(k,async()=>{const items=await read(path,limit,k);return k==='history'?items.map(v=>({id:v.id})):items;});}
+    function seeds(){
+      const history=out.history.slice(0,15).filter(v=>!seedHistory.has(v.id));
+      const subs=out.subs.slice(0,40).filter(v=>!seedHistory.has(v.id));
+      const h=pickN(history,3),b=pickN(subs,4);
+      return [...new Set((attempts.similar%2?[...b,...h]:[...h,...b]).map(v=>v.id))];
+    }
+    async function one(k){
+      if(signal.aborted)throw new Error('Cancelled');
+      const append=attempts[k]>0||extend||cacheFresh(cache.get(k));
+      let id;
+      if(k==='similar'){
+        let pool=seeds();if(!pool.length&&!extend&&!attempts[k]){seedHistory.clear();pool=seeds();}
+        id=pool[0];if(!id){if(!extend&&!attempts[k]){merge(k,[],false);onSource(k,out,'empty');}return false;}
+        seedHistory.add(id);
+      }
+      attempts[k]++;
+      return get(k,async()=>{
+        if(k==='random')return pickN(await read('/results?search_query='+encodeURIComponent(discoveryQueries(1)[0]),60,'random'),24);
+        return readRelated(id);
+      },append);
+    }
+    // Start independent requests together. Related videos only depend on seed pools.
+    const bases=settle([s.subsPct>0||!cacheFresh(cache.get('similar'))||extend?base('subs','/feed/subscriptions',160):Promise.resolve(),base('history','/feed/history',40)]);
+    const initial=k=>wanted(k)&&(extend||!cacheFresh(cache.get(k)))?one(k):Promise.resolve();
+    const random=initial('random'), similar=bases.then(()=>initial('similar'));
+    await settle([random,similar]);
+    // Ask for another page only when the quota or creator diversity is short.
+    // Fresh cached pools are not automatically expanded on an ordinary cache hit.
+    const max=extend?2:4;
+    for(let round=1;round<max;round++){
+      const keys=['similar','random'].filter(k=>wanted(k)&&!failed.has(k)&&attempts[k]>0&&attempts[k]<max&&(needsMore(out,s,k,excluded,recentIds)||(!extend&&k==='random'&&attempts[k]<2&&quotas(weights(s),s.total).random>=8)));
+      if(!keys.length)break;
+      const results=await Promise.allSettled(keys.map(one));
+      const failure=results.find(r=>r.status==='rejected');if(failure)throw failure.reason;
+      if(results.every(r=>!r.value))break;
+    }
+    for(const k of needed)if(!out[k].length&&!warnings.some(w=>w.startsWith(k+' ')))warnings.push(k+' unavailable or empty');
+    return {out,warnings:[...new Set(warnings)]};
+  }
+  function cleanState(raw={},now=Date.now(),useHistory=false){
+    const cache={};
+    for(const k of CACHE_KEYS){
+      const entry=raw.cache?.[k];
+      // Similar results may be derived from history. Purge on option changes
+      // at the broker; never restore history IDs without opt-in.
+      if(k==='history'&&!useHistory||!cacheUsable(entry,k,useHistory,now))continue;
+      const seen=new Set(),items=[];
+      for(const v of entry.items){
+        if(!validId(v?.id)||seen.has(v.id)||k!=='history'&&!v.title)continue;
+        seen.add(v.id);
+        const field=(key,max)=>typeof v[key]==='string'?v[key].slice(0,max):'';
+        items.push(k==='history'?{id:v.id}:{id:v.id,title:field('title',300),channel:field('channel',200),meta:field('meta',200),duration:field('duration',32)});
+        if(items.length>=(k==='history'?40:160))break;
+      }
+      cache[k]={time:entry.time,items};
+    }
+    const recent=(Array.isArray(raw.recent)?raw.recent:[]).filter(pair=>Array.isArray(pair)&&validId(pair[0])&&Number.isFinite(pair[1])&&pair[1]<=now&&now-pair[1]<RECENT_TTL).sort((a,b)=>a[1]-b[1]).slice(-500);
+    const strings=(a,n)=>Array.isArray(a)?[...new Set(a.filter(x=>typeof x==='string'&&x.length<=100))].slice(-n):[];
+    const past=t=>Number.isFinite(t)&&t>=0&&t<=now?t:0;
+    return {cache,recent,view:cleanView(raw.view,now),topics:strings(raw.topics,100),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt),blockedUntil:Number.isFinite(raw.blockedUntil)&&raw.blockedUntil>now?Math.min(raw.blockedUntil,now+60000):0};
+  }
+  // New lockup renderers put duration in thumbnail badges rather than metadata.
+  // Only inspect thumbnail badge objects, never titles or view counts.
+  function thumbnailDuration(image){
+    let live='';
+    function walk(node,inBadge=false){
+      if(!node||typeof node!=='object')return '';
+      if(Array.isArray(node)){for(const child of node){const v=walk(child,inBadge);if(v)return v;}return '';}
+      for(const [key,val] of Object.entries(node)){
+        const badge=inBadge||/badge/i.test(key);
+        if(badge&&key==='text'){
+          const t=typeof val==='string'?val:val?.content??val?.simpleText??val?.runs?.map(r=>r.text).join('')??'';
+          if(/^\d+(?::[0-5]\d)+$/.test(t.trim()))return t.trim();
+          if(/^live$/i.test(t.trim()))live='LIVE';
+        }
+        const found=walk(val,badge);if(found)return found;
+      }
+      return '';
+    }
+    return walk(image)||live;
+  }
+  // Extract a balanced JSON object without relying on script-tag formatting or executing remote code.
+  function initialData(html) {
+    const pattern=/(?:\b(?:var|let|const)\s+ytInitialData|window\s*\[\s*["']ytInitialData["']\s*\]|window\.ytInitialData|\bytInitialData)\s*=\s*(?=\{)/g;
+    for(const match of html.matchAll(pattern)){
+      const start=match.index+match[0].length; let depth=0,quoted=false,escaped=false;
+      for(let i=start;i<html.length;i++){
+        const c=html[i];
+        if(quoted){if(escaped)escaped=false;else if(c==='\\')escaped=true;else if(c==='"')quoted=false;continue;}
+        if(c==='"'){quoted=true;continue;}
+        if(c==='{')depth++;
+        else if(c==='}'&&--depth===0){try{return JSON.parse(html.slice(start,i+1));}catch{break;}}
+      }
+    }
+    throw new Error('YouTube page data unavailable');
+  }
+  const api={progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,freshSubscriptions,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
+  if(typeof module!=='undefined'&&module.exports)module.exports=api;
+  else globalThis.MixFeedEngine=api;
+})();

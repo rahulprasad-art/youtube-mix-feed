@@ -31,6 +31,11 @@ api.runtime.onMessage.addListener((message,sender)=>{
     const config=E.settings(await api.storage.local.get(E.DEFAULTS));
     if(!config.enabled||config.useHistory!==message.useHistory)return {ok:false};
     if(!E.validAccountKey(message.account))return {ok:false};
+    // An unrecognized document must never overwrite or read the last known account.
+    // Its data is confined to content-script memory until a recognizable hint arrives.
+    if(message.account.startsWith('unknown:'))return message.type==='claim'
+      ?{ok:true,transient:true,state:E.cleanState(undefined,Date.now(),config.useHistory)}
+      :{ok:true};
     const stored=(await api.storage.session.get(key))[key];
     if(message.type==='claim'){
       const state=E.cleanState(stored?.useHistory===config.useHistory&&stored.account===message.account?stored.state:undefined,Date.now(),config.useHistory);

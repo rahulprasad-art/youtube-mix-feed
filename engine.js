@@ -34,10 +34,18 @@
     for(let i=0;i<list.length;i+=10)out.push(...shuffle(list.slice(i,i+10),rng));
     return out;
   }
-  function mix(src, raw, excluded=new Set(), recent=new Set(), rng=Math.random, {allowRecent=true}={}) {
-    const s=settings(raw), w=weights(s), target=quotas(w,s.total);
+  function mix(src, raw, excluded=new Set(), recent=new Set(), rng=Math.random, {allowRecent=true,locked=[],limit,channelSeed=[]}={}) {
+    const s=settings(raw);if(Number.isInteger(limit)&&limit>0)s.total=Math.min(s.total,limit);
+    const w=weights(s), target=quotas(w,s.total);
     const blocked=new Set([...excluded,...(src.history||[]).map(v=>v.id)]);
     const used=new Set(blocked), channels=new Map(), result=[], counts={subs:0,similar:0,random:0};
+    for(const v of channelSeed)if(v.channel)channels.set(v.channel,(channels.get(v.channel)||0)+1);
+    // Already displayed progressive cards are immutable; fill only the remaining quota.
+    for(const v of locked){
+      if(result.length>=s.total||!KEYS.includes(v.src)||!w[v.src]||!validId(v.id)||!v.title||used.has(v.id))continue;
+      used.add(v.id);result.push(v);counts[v.src]++;
+      if(v.channel)channels.set(v.channel,(channels.get(v.channel)||0)+1);
+    }
     const subIds=new Set((src.subs||[]).map(v=>v.id));
     const similarIds=new Set((src.similar||[]).map(v=>v.id));
     const pools=Object.fromEntries(KEYS.map(k=>{
@@ -69,6 +77,58 @@
       }
     }
     return {items:shuffle(result,rng),counts,target};
+  }
+  // Reserve slots once; never replace a card the user can already see.
+  function progressiveSlots(raw,rng=Math.random){
+    const s=settings(raw),q=quotas(weights(s),s.total);
+    return shuffle(KEYS.flatMap(k=>Array.from({length:q[k]},()=>({source:k,item:null}))),rng);
+  }
+  function placeSlots(slots,items,overflow=false){
+    const used=new Set(slots.filter(x=>x.item).map(x=>x.item.id)),added=[];
+    function pass(allowOverflow){
+      for(const v of items){
+        if(used.has(v.id))continue;
+        let i=slots.findIndex(x=>!x.item&&x.source===v.src);
+        if(i<0&&allowOverflow)i=slots.findIndex(x=>!x.item);
+        if(i<0)continue;
+        slots[i].item=v;used.add(v.id);added.push(i);
+      }
+    }
+    pass(false);if(overflow)pass(true);return added;
+  }
+  function progressivePick(out,raw,key,slots,recent,rng=Math.random){
+    const s=settings(raw);
+    // History-enabled loads are deliberately not progressive: wait until the
+    // opted-in history filter has been successfully refreshed.
+    if(s.useHistory||!KEYS.includes(key))return [];
+    const count=slots.filter(x=>x.source===key&&!x.item).length;
+    if(!count)return [];
+    const locked=slots.map(x=>x.item).filter(Boolean);
+    const blocked=new Set(locked.map(v=>v.id));
+    const earlier=KEYS.slice(0,KEYS.indexOf(key));
+    for(const k of earlier)if(weights(s)[k])for(const v of out[k]||[])blocked.add(v.id);
+    // Reuse the normal channel cap, freshness ordering and history exclusion.
+    const solo={...s,subsPct:key==='subs'?100:0,similarPct:key==='similar'?100:0,randomPct:key==='random'?100:0};
+    return mix(out,solo,blocked,recent,rng,{allowRecent:false,limit:count,channelSeed:locked}).items;
+  }
+  // Coalesce identical requests only within the same cancellation/privacy scope.
+  function createDeduper(){
+    const scopes=new WeakMap();
+    return (signal,key,fn)=>{
+      if(signal.aborted)return Promise.reject(new Error('Cancelled'));
+      let pending=scopes.get(signal);if(!pending){pending=new Map();scopes.set(signal,pending);}
+      if(pending.has(key))return pending.get(key);
+      const work=Promise.resolve().then(()=>{if(signal.aborted)throw new Error('Cancelled');return fn();});
+      pending.set(key,work);
+      const clear=()=>{if(pending.get(key)===work)pending.delete(key);};work.then(clear,clear);
+      return work;
+    };
+  }
+  function intervalUnion(intervals){
+    const sorted=intervals.filter(([a,b])=>Number.isFinite(a)&&Number.isFinite(b)&&b>=a).sort((a,b)=>a[0]-b[0]);
+    let total=0,end=-Infinity;
+    for(const [a,b] of sorted){total+=Math.max(0,b-Math.max(a,end));end=Math.max(end,b);}
+    return total;
   }
   const TTL=10*60*1000, EMPTY_TTL=60*1000, RECENT_TTL=60*60*1000;
   const STALE_TTL=30*60*1000;
@@ -144,12 +204,15 @@
     const failure=results.find(r=>r.status==='rejected');if(failure)throw failure.reason;
   }
   const pickN=(arr,n)=>shuffle(arr).slice(0,n);
-  async function acquireSources(s,{cache,recent,seedHistory,signal,metrics,read,readRelated,discoveryQueries,limited}, {cachedOnly=false,extend=false,targets=[],historyOnly=false,excluded=new Set()}={}) {
-    const out=cachedSources(cache,s), warnings=[],needed=neededSources(s), attempts={similar:0,random:0};
+  async function acquireSources(s,{cache,recent,seedHistory,signal,metrics,read,readRelated,discoveryQueries,limited,onSource=()=>{}}, {cachedOnly=false,allowStale=false,extend=false,targets=[],historyOnly=false,excluded=new Set()}={}) {
+    const out=cachedSources(cache,s,cachedOnly&&allowStale), warnings=[],needed=neededSources(s), attempts={similar:0,random:0};
     const failed=new Set();
     const recentIds=new Set([...recent].filter(([,t])=>Date.now()-t<RECENT_TTL).map(([id])=>id));
-    for(const k of needed)if(cacheFresh(cache.get(k)))metrics.cacheHits++;
-    if(cachedOnly){for(const k of needed)if(!cacheFresh(cache.get(k)))warnings.push(k+' not cached');return {out,warnings};}
+    for(const k of needed){
+      const fresh=cacheFresh(cache.get(k)),usable=cachedOnly&&allowStale&&cacheUsable(cache.get(k),k,s.useHistory);
+      if(fresh||usable){metrics.cacheHits++;onSource(k,out,fresh?'cache':'stale');}
+    }
+    if(cachedOnly){for(const k of needed)if(!(allowStale?cacheUsable(cache.get(k),k,s.useHistory):cacheFresh(cache.get(k))))warnings.push(k+' not cached');return {out,warnings};}
     const wanted=k=>needed.includes(k)&&(!historyOnly||k==='history')&&(!extend||targets.includes(k)||(k==='subs'&&targets.includes('similar'))||(k==='history'&&targets.length>0));
     function merge(k,items,append){
       const old=append?out[k]:[],seen=new Set(),merged=[];
@@ -159,10 +222,12 @@
     }
     async function get(k,fn,append=false){
       if(signal.aborted)throw new Error('Cancelled');
-      try{const items=await fn();if(signal.aborted)throw new Error('Cancelled');merge(k,items,append);return true;}
-      catch(err){if(signal.aborted||limited(err))throw err;warnings.push(k+' unavailable');failed.add(k);return false;}
+      let items;
+      try{items=await fn();if(signal.aborted)throw new Error('Cancelled');}
+      catch(err){if(!signal.aborted)onSource(k,out,'error');if(signal.aborted||limited(err))throw err;warnings.push(k+' unavailable');failed.add(k);return false;}
+      merge(k,items,append);onSource(k,out,'network');return true;
     }
-    async function base(k,path,limit){if(wanted(k)&&!cacheFresh(cache.get(k)))await get(k,async()=>{const items=await read(path,limit);return k==='history'?items.map(v=>({id:v.id})):items;});}
+    async function base(k,path,limit){if(wanted(k)&&!cacheFresh(cache.get(k)))await get(k,async()=>{const items=await read(path,limit,k);return k==='history'?items.map(v=>({id:v.id})):items;});}
     function seeds(){
       const history=out.history.slice(0,15).filter(v=>!seedHistory.has(v.id));
       const subs=out.subs.slice(0,40).filter(v=>!seedHistory.has(v.id));
@@ -170,16 +235,17 @@
       return [...new Set((attempts.similar%2?[...b,...h]:[...h,...b]).map(v=>v.id))];
     }
     async function one(k){
+      if(signal.aborted)throw new Error('Cancelled');
       const append=attempts[k]>0||extend||cacheFresh(cache.get(k));
       let id;
       if(k==='similar'){
         let pool=seeds();if(!pool.length&&!extend&&!attempts[k]){seedHistory.clear();pool=seeds();}
-        id=pool[0];if(!id){if(!extend&&!attempts[k])merge(k,[],false);return false;}
+        id=pool[0];if(!id){if(!extend&&!attempts[k]){merge(k,[],false);onSource(k,out,'empty');}return false;}
         seedHistory.add(id);
       }
       attempts[k]++;
       return get(k,async()=>{
-        if(k==='random')return pickN(await read('/results?search_query='+encodeURIComponent(discoveryQueries(1)[0]),60),24);
+        if(k==='random')return pickN(await read('/results?search_query='+encodeURIComponent(discoveryQueries(1)[0]),60,'random'),24);
         return readRelated(id);
       },append);
     }
@@ -258,7 +324,7 @@
     }
     throw new Error('YouTube page data unavailable');
   }
-  const api={DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,freshSubscriptions,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
+  const api={progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,freshSubscriptions,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else globalThis.MixFeedEngine=api;
 })();
