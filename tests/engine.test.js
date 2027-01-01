@@ -51,14 +51,6 @@ test('saved state keeps only the eight newest category pools',()=>{
   names.forEach((n,i)=>{cache[scope(n)]={time:now-1000*(i+1),items:[{id:String(i).padStart(11,'0'),title:n}]};});
   assert.deepEqual(Object.keys(E.cleanState({cache},now).cache).sort(),names.slice(0,8).map(scope).sort());
 });
-test('discovery topics follow interests and the unexpected setting',()=>{
-  const broad=['broad one','broad two'];
-  const pick=(surprisePct,category='All')=>{const s=E.categorySettings({interests:['Cars'],customCategories:['Cars'],surprisePct},category),history=new Set();return Array.from({length:30},()=>E.discoveryTopic(s,broad,history));};
-  assert(pick(0).every(t=>t.startsWith('Cars')));
-  assert(pick(100).every(t=>broad.includes(t)));
-  assert(pick(100,'Cars').every(t=>t.startsWith('Cars')));
-  assert(pick(0,'Discovery').every(t=>broad.includes(t)));
-});
 test('music filter accepts recognizable songs and rejects filler',()=>{
   for(const v of [{title:'Artist - Song (Official Music Video)',duration:'3:40'},{title:'Song (Official Audio)'},{title:'Song',channel:'Artist - Topic'},{title:'Song',channel:'ArtistVEVO'},{title:'Song (Official Audio)',duration:'20:00'}])assert.equal(E.isSong(v),true,v.title);
   for(const v of [{title:'Song'},{title:''},{title:'Official Music Video reaction'},{title:'Best songs compilation (Official Audio)'},{title:'Song (Official Audio)',duration:'20:01'},{title:'Song (Official Audio)',duration:'1:00:00'}])assert.equal(E.isSong(v),false,v.title);
@@ -105,21 +97,16 @@ test('More like this needs only related videos and keeps its own pool',()=>{
 });
 test('More like this widens through related videos without showing the original',async()=>{
   const s=E.categorySettings({...base,total:24},'like:'+v(9).id),visited=[];
-  const {out}=await E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>assert.fail('no other source'),readRelated:async id=>{visited.push(id);return [v(9),...pool(visited.length*20,10)];},discoveryQueries:()=>[],limited:()=>false});
+  const {out}=await E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>assert.fail('no other source'),readRelated:async id=>{visited.push(id);return [v(9),...pool(visited.length*20,10)];},nextSearch:()=>assert.fail('no search'),limited:()=>false});
   assert.equal(visited[0],v(9).id);assert(visited.length>1);assert(!out.similar.some(x=>x.id===v(9).id));assert.match(out.similar.at(-1).why+out.similar[0].why,/Because of “Video \d+”/);
 });
 test('channel IDs come only from valid channel links',()=>{
   const id='UC'+'a'.repeat(22);
   assert.equal(E.findChannelId({runs:[{navigationEndpoint:{browseEndpoint:{browseId:id}}}]}),id);assert.equal(E.findChannelId({browseEndpoint:{browseId:'FEhistory'}}),'');assert.equal(E.channelId('UC"><script>'),'');
 });
-test('searches are traced back to the interest that caused them',()=>{
-  const s=E.settings({interests:['Science','Cars'],customCategories:['Cars']});
-  assert.equal(E.queryInterest(s,'astronomy explained'),'Science');assert.equal(E.queryInterest(s,'Cars documentary'),'Cars');assert.equal(E.queryInterest(s,'bonsai'),'');
-});
-
 test('a large discovery quota requests its pages together and keeps both',async()=>{
   const s=E.categorySettings(base,'Gaming'),waiting=[];let n=0;
-  const done=E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>new Promise(r=>{const start=++n*100;waiting.push(()=>r(pool(start,20)));}),readRelated:()=>assert.fail('not needed'),discoveryQueries:()=>['q'],limited:()=>false});
-  await new Promise(r=>setTimeout(r,5));assert.equal(waiting.length,2);waiting[1]();await new Promise(r=>setTimeout(r,5));waiting[0]();
-  const {out}=await done;assert.equal(n,2);assert.equal(out.random.length,40);
+  const done=E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>new Promise(r=>{const start=++n*100;waiting.push(()=>r(pool(start,20)));}),readRelated:()=>assert.fail('not needed'),nextSearch:()=>({query:'q'+n,topic:'Gaming/T'+n,category:'Gaming',interest:''}),limited:()=>false});
+  await new Promise(r=>setTimeout(r,5));assert.equal(waiting.length,4);for(const i of [1,0,3,2]){waiting[i]();await new Promise(r=>setTimeout(r,2));}
+  const {out}=await done;assert.equal(n,4);assert.equal(out.random.length,80);
 });

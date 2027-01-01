@@ -1,9 +1,8 @@
 // Mix Feed for YouTube — independent, local-only recommendation controls.
 (() => {
   'use strict';
-  const E = globalThis.MixFeedEngine;
-  const {DEFAULTS, shuffle, validId, initialData, mix, settings: normalize} = E;
-  const pickN = (arr,n) => shuffle(arr).slice(0,n);
+  const E = globalThis.MixFeedEngine, T = globalThis.MixFeedTopics;
+  const {DEFAULTS, validId, initialData, mix, settings: normalize} = E;
   const text = t => t?.simpleText ?? t?.runs?.map(r=>r.text).join('') ?? '';
   const HOME = 'ytd-browse[page-subtype="home"]:not([hidden]) ytd-rich-grid-renderer';
   const REFRESH_MS = 5000;
@@ -77,22 +76,6 @@
     if(signal.aborted)return;
     try{await api.runtime.sendMessage({type:'save',owner,account,useHistory:config.useHistory,state:snapshot()});}catch{/* degrade to in-tab memory */}
   }
-  const RANDOM_TOPICS = [
-    'woodworking', 'jazz piano', 'street food', 'documentary', 'speedrun', 'origami',
-    'astronomy', 'chess', 'pottery', 'synthwave', 'how it\'s made', 'live session',
-    'drone footage', 'bouldering', 'home cooking', 'mechanical keyboard', 'retro gaming',
-    'physics explained', 'tiny house', 'restoration', 'travel vlog', 'card magic', 'beatbox',
-    'calligraphy', 'linguistics', 'urban exploration', 'aquascaping', 'bird watching',
-    'stand up comedy', 'short film', 'animation', 'math puzzle', 'architecture', 'blacksmith',
-    'electronics repair', 'fingerstyle guitar', 'history mystery', 'deep sea', 'volcano',
-    'train journey', 'bonsai', 'baking bread', 'interview', 'street photography', 'robotics',
-    'philosophy', 'board games', 'van life', 'film analysis', 'orchestra', 'gardening',
-    'space exploration', 'skateboarding', 'language learning', 'engineering failure',
-    'abandoned places', 'wildlife', 'coffee', 'knife making', 'game design', 'economics explained',
-    'mountain hiking', 'cyberpunk', 'drum cover', 'science experiment', 'ancient civilizations',
-  ];
-
-
   function h(tag, props={}, ...children) {
     const el=document.createElement(tag);
     for(const [k,v] of Object.entries(props)) {
@@ -153,6 +136,7 @@
       },signal).catch(err=>{if(!record.outcome.startsWith('HTTP '))record.outcome=signal.aborted?'cancelled':'error';throw err;});
     });
   }
+  const pageLanguage=()=>document.documentElement?.getAttribute('lang')||'en';
   // Turn one renderer object into {id, title, channel, meta, duration}, or null.
   // Handles the older *VideoRenderer shapes and the newer lockupViewModel shape.
   function parseRenderer(key, r) {
@@ -169,6 +153,7 @@
         meta: [text(r.viewCountText) || text(r.shortViewCountText), text(r.publishedTimeText)]
           .filter(Boolean).join(' • '),
         duration: text(r.lengthText) || text(overlay?.text),
+        age: E.ageDays(text(r.publishedTimeText), pageLanguage()),
       };
     }
 
@@ -185,6 +170,7 @@
         channelId: E.findChannelId([rows, md?.image]),
         meta: parts.slice(1).join(' • '),
         duration: E.thumbnailDuration(r.contentImage),
+        age: E.ageDays(parts.slice(1).join(' • '), pageLanguage()),
       };
     }
     return null;
@@ -211,23 +197,13 @@
     return out;
   }
 
-  const FORMATS=['explained','documentary','beginner guide','interview','behind the scenes','history','creative process','field notes','lecture','short film'];
-  function discoveryQueries(s,n=4) {
-    return Array.from({length:n},()=>{
-      const topic=E.discoveryTopic(s,RANDOM_TOPICS,topicHistory);
-      // Dedicated category queries are anchored in their topic; avoid adding
-      // unrelated years or generic formats to a category-specific search.
-      if(E.isMusicQuery(topic)||s.category!=='All'&&s.category!=='Discovery')return topic;
-      return Math.random()<0.45?topic:`${topic} ${pickN(FORMATS,1)[0]}${Math.random()<0.2?' '+(2008+Math.floor(Math.random()*18)):''}`;
-    });
-  }
   const neededSources=E.neededSources;
   const cachedSources=(s,allowStale=false)=>E.cachedSources(E.scopedCache(cache,s),s,allowStale);
   function limited(err){return /HTTP (429|403)|limited requests/.test(err?.message);}
   function sources(s,signal,metrics,options,onProgress){
     const read=async(path,limit,source)=>{const data=await fetchInitialData(path,source,signal,metrics),t=clock();try{return collectVideos(data,limit);}finally{metrics.parseMs+=clock()-t;}};
     const readRelated=async id=>{const data=await fetchInitialData('/watch?v='+encodeURIComponent(id),'similar',signal,metrics),t=clock();try{return collectVideos(data.contents?.twoColumnWatchNextResults?.secondaryResults,80).filter(v=>v.id!==id);}finally{metrics.parseMs+=clock()-t;}};
-    return E.acquireSources(s,{cache:E.scopedCache(cache,s),recent,seedHistory,signal,metrics,read,readRelated,discoveryQueries:n=>discoveryQueries(s,n),limited,onSource:(k,out,kind)=>{markSource(metrics,k,out,kind);onProgress?.(k,out,kind);}},options);
+    return E.acquireSources(s,{cache:E.scopedCache(cache,s),recent,seedHistory,signal,metrics,read,readRelated,nextSearch:()=>T.planSearch(s,topicHistory),limited,onSource:(k,out,kind)=>{markSource(metrics,k,out,kind);onProgress?.(k,out,kind);}},options);
   }
   // Blocks are saved one at a time so quick clicks cannot overwrite each other.
   let blockQueue=Promise.resolve(),fillMode=null,openMenu=null,toastTimer=null;
@@ -376,7 +352,7 @@
     if(s.useHistory&&!E.cacheFresh(cache.get('history')))return;
     const targets=['similar','random'].filter(k=>E.weights(s)[k]>0);if(!targets.length)return;
     prefetchedView=view.id;
-    if(mix(cachedSources(s,!s.useHistory),s,displayed,new Set(recent.keys()),Math.random,{allowRecent:false}).items.length>=s.total)return;
+    if(mix(cachedSources(s,!s.useHistory),s,displayed,new Set(recent.keys()),Math.random,{allowRecent:false,previous:visibleItems}).items.length>=s.total)return;
     const job={controller:new AbortController()},signal=job.controller.signal,held=lease,hint=accountSignal,metrics=newMetrics('prefetch');
     const valid=()=>!signal.aborted&&box===activeBox&&hint===accountHint();
     prefetchJob=job;moreAt=now;
@@ -584,8 +560,8 @@
       const {out,warnings}=await sources(s,c.signal,metrics,{cachedOnly:mode==='shuffle'||(append&&!historyExpired),allowStale:(mode==='shuffle'||append)&&!s.useHistory,historyOnly:append&&historyExpired,excluded:append?displayed:new Set()},progress);
       if(!current())return;
       if(s.useHistory&&!E.cacheFresh(cache.get('history'))){status.textContent='Could not refresh watch history. Try Refresh or disable history in settings.';await persistState();return;}
-      const excluded=append?displayed:new Set(), recentIds=new Set(recent.keys());
-      let result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false,locked:slots?slotItems(slots):[]});
+      const excluded=append?displayed:new Set(), recentIds=new Set(recent.keys()), previous=append?[...visibleItems]:[];
+      let result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false,previous,locked:slots?slotItems(slots):[]});
       // Load more uses unused cached candidates first. Fetch at most two new
       // related pages and two discovery searches if the pool is too small.
       if(append&&result.items.length<s.total&&Date.now()>=blockedUntil&&Date.now()-moreAt>=MORE_FETCH_MS){
@@ -597,12 +573,12 @@
           moreAt=Date.now();await persistState();
           const extra=await sources(s,c.signal,metrics,{extend:true,targets,excluded});if(!current())return;
           Object.assign(out,extra.out);warnings.push(...extra.warnings);
-          result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false});
+          result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false,previous});
         }
       }
       // Prefer a complete mix when fresh candidates are insufficient, but
       // never repeat an already displayed card in the same feed.
-      if(result.items.length<s.total)result=mix(out,s,excluded,recentIds,Math.random,{locked:slots?slotItems(slots):[]});
+      if(result.items.length<s.total)result=mix(out,s,excluded,recentIds,Math.random,{previous,locked:slots?slotItems(slots):[]});
       if(!current())return;
       // A block added while this batch was loading must also apply to it.
       if(append){const blocked=E.blockFilter(config);result.items=result.items.filter(v=>!blocked(v));}
@@ -612,18 +588,18 @@
         if(warnings.length)status.textContent+=' ('+warnings.join('; ')+')';await persistState();if(mode==='shuffle'&&!s.useHistory)revalidate();return;
       }
       if(!await mounted())return;
-      const previous=append?visibleItems:[];
+      const before=append?visibleItems:[];
       if(slots){paint(()=>{paintSlots(grid,slots,result.items,true);clearSkeleton(grid);});metrics.completeFeedMs=clock()-started;result.items=slotItems(slots);}
-      const added=result.items.slice(0,E.MAX_VIEW-previous.length);
+      const added=result.items.slice(0,E.MAX_VIEW-before.length);
       if(!added.length){status.textContent='Feed limit reached. Shuffle or Refresh to start a new mix.';return;}
       remember(added);
       const position=capturePosition();
-      view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items:[...previous,...added],position});
+      view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items:[...before,...added],position});
       // Save the final ordered view; progressive cards already on screen keep
       // their positions. Subsequent position updates cannot replace a newer snapshot.
       await persistState();if(!current())return;
       paint(()=>{if(slots){visibleItems=[...view.items];displayed=new Set(visibleItems.map(v=>v.id));}
-      else if(append&&previous.length){clearSkeleton(grid);grid.append(...added.map(v=>card(v)));added.forEach(v=>displayed.add(v.id));visibleItems=[...view.items];}
+      else if(append&&before.length){clearSkeleton(grid);grid.append(...added.map(v=>card(v)));added.forEach(v=>displayed.add(v.id));visibleItems=[...view.items];}
       else renderView(grid,view.items);});
       complete();status.textContent=feedStatus(view.items)+(warnings.length?' · '+warnings.join('; '):'');
       applyOriginal(box);savePosition();

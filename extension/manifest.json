@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mix Feed for YouTube",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Custom YouTube home feed with subscriptions, similar videos, discovery and topic-based feeds.",
   "permissions": [
     "storage"
@@ -15,6 +15,8 @@
         "https://www.youtube.com/*"
       ],
       "js": [
+        "topics.js",
+        "ranking.js",
         "engine.js",
         "content.js"
       ],
@@ -53,6 +55,8 @@
   },
   "background": {
     "scripts": [
+      "topics.js",
+      "ranking.js",
       "engine.js",
       "background.js"
     ],
