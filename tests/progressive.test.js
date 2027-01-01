@@ -40,7 +40,7 @@ test('wall-clock network union excludes overlapping durations and gaps',()=>{
   assert.equal(E.intervalUnion([[0,100],[50,150],[200,250],[250,270]]),220);assert.equal(E.intervalUnion([]),0);assert.equal(E.intervalUnion([[50,20],[NaN,80],[0,20]]),20);
 });
 test('stale cached-only acquisition accepts eligible non-history pools and no network calls',async()=>{
-  const now=Date.now(),cache=new Map([['subs',{time:now-E.TTL-1000,items:pool(1,40)}],['similar',{time:now-E.TTL-1000,items:pool(100,30)}],['random',{time:now-E.TTL-1000,items:pool(200,30)}]]),metrics={cacheHits:0},seen=[];
+  const now=Date.now(),cache=new Map([['subs',{time:now-E.TTL-1000,items:pool(1,40)}],['similar',{time:now-E.POOL_TTL-1000,items:pool(100,30)}],['random',{time:now-E.POOL_TTL-1000,items:pool(200,30)}]]),metrics={cacheHits:0},seen=[];
   const deps={cache,recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics,read:()=>assert.fail('network'),readRelated:()=>assert.fail('network'),nextSearch:()=>assert.fail('search'),limited:()=>false,onSource:(k,o,kind)=>seen.push([k,kind])};
   const r=await E.acquireSources(s,deps,{cachedOnly:true,allowStale:true});assert.equal(metrics.cacheHits,3);assert.equal(r.warnings.length,0);assert.equal(E.mix(r.out,s).items.length,24);assert(seen.every(x=>x[1]==='stale'));
   const h=await E.acquireSources({...s,useHistory:true},deps,{cachedOnly:true,allowStale:true});assert.equal(h.out.subs.length,0);assert(h.warnings.includes('history not cached'));

@@ -239,8 +239,11 @@
     for(const [a,b] of sorted){total+=Math.max(0,b-Math.max(a,end));end=Math.max(end,b);}
     return total;
   }
-  const TTL=10*60*1000, EMPTY_TTL=60*1000, RECENT_TTL=60*60*1000;
-  const STALE_TTL=30*60*1000;
+  /* Lists that change are fetched again after TTL. Search results and related
+   * videos stay useful for hours, and each is normally shown once. Older ones, up
+   * to STALE_TTL, are used only while new requests are not possible or on their way. */
+  const TTL=30*60*1000, POOL_TTL=6*60*60*1000, EMPTY_TTL=60*1000, RECENT_TTL=60*60*1000;
+  const STALE_TTL=12*60*60*1000, REFRESH_TTL=2*60*1000, MAX_POOL=160;
   const VIEW_TTL=60*60*1000, MAX_VIEW=240;
   const viewKey=raw=>{const s=settings(raw);const base=[s.subsPct,s.similarPct,s.randomPct,s.total,s.useHistory?1:0].join(':')+(s.minMinutes||s.maxMinutes?`:${s.minMinutes}-${s.maxMinutes}`:'');const scope=discoveryScope(s);return scope==='random'?base:base+'|'+scope;};
   function cleanPosition(pos){
@@ -289,15 +292,16 @@
     try{const u=new URL(src);if(/default[-_]user/i.test(u.pathname))return '';if(u.protocol!=='https:'||!/(^|\.)googleusercontent\.com$|(^|\.)ggpht\.com$/.test(u.hostname))return '';if(!/^\/(?:a|a-|ytc|yti)\//.test(u.pathname))return '';return u.origin+u.pathname.replace(/=s\d+[^/]*$/,'');}catch{return '';}
   }
   const CACHE_KEYS=['subs','history','similar','random'];
-  function cacheFresh(entry,now=Date.now()){
-    return !!entry&&Array.isArray(entry.items)&&Number.isFinite(entry.time)&&entry.time<=now&&now-entry.time<(entry.items.length?TTL:EMPTY_TTL);
+  function cacheFresh(entry,key,now=Date.now()){
+    return !!entry&&Array.isArray(entry.items)&&Number.isFinite(entry.time)&&entry.time<=now&&now-entry.time<(!entry.items.length?EMPTY_TTL:/^(similar|random)/.test(key)?POOL_TTL:TTL);
   }
   // Stale data is allowed only for non-history sessions and nonempty pools.
   function cacheUsable(entry,key,useHistory,now=Date.now()){
-    return cacheFresh(entry,now)||(!useHistory&&key!=='history'&&entry?.items?.length>0&&Array.isArray(entry.items)&&Number.isFinite(entry.time)&&entry.time<=now&&now-entry.time<STALE_TTL);
+    return cacheFresh(entry,key,now)||(!useHistory&&key!=='history'&&entry?.items?.length>0&&Array.isArray(entry.items)&&Number.isFinite(entry.time)&&entry.time<=now&&now-entry.time<STALE_TTL);
   }
   // Count fresh, unique candidates, preserving the mixer's source precedence.
-  function needsMore(src,s,key,excluded=new Set(),recent=new Set()){
+  const ENOUGH=2/3;
+  function needsMore(src,s,key,excluded=new Set(),recent=new Set(),variety=true){
     const w=weights(s),target=quotas(w,s.total)[key];
     if(!w[key])return false;
     const blocked=new Set([...excluded,...recent,...(src.history||[]).map(v=>v.id)]);
@@ -307,8 +311,28 @@
     const available=(src[key]||[]).filter(v=>validId(v.id)&&v.title&&!blocked.has(v.id)&&allowed(v)&&!s.taste?.avoid(v));
     const unique=new Map(available.map(v=>[v.id,v]));
     const channels=new Set([...unique.values()].map(v=>v.channel).filter(Boolean));
-    // Avoid unnecessary extra requests for a tiny quota, but prefer several creators.
-    return unique.size<target||channels.size<Math.min(3,target);
+    // Two thirds of a quota is enough; other sources fill the rest. Every page more
+    // is another request. A large search quota should still cover several topics.
+    const topics=new Set([...unique.values()].map(v=>v.topic)).size;
+    return unique.size<Math.ceil(target*ENOUGH)||channels.size<Math.min(3,target)||variety&&key==='random'&&topics<R.searchPages(target);
+  }
+  // Unseen videos on hand, whichever source they came from.
+  function available(src,s,excluded=new Set(),recent=new Set()){
+    const w=weights(s),allowed=allowFilter(s),ids=new Set(),blocked=new Set((src.history||[]).map(v=>v.id));
+    for(const k of KEYS)if(w[k])for(const v of src[k]||[])if(validId(v.id)&&v.title&&!excluded.has(v.id)&&!recent.has(v.id)&&!blocked.has(v.id)&&allowed(v)&&!s.taste?.avoid(v))ids.add(v.id);
+    return ids.size;
+  }
+  const enough=(src,s,excluded,recent)=>available(src,s,excluded,recent)>=Math.ceil(s.total*ENOUGH);
+  // Combine what two tabs of one account have saved. Newer pages come first.
+  function mergePools(saved={},incoming={}){
+    const out={...saved};
+    for(const [k,entry] of Object.entries(incoming)){
+      const old=out[k];
+      if(!old||!/^(similar|random)/.test(k)){if(!old||entry.time>=old.time)out[k]=entry;continue;}
+      const [first,second]=entry.time>=old.time?[entry,old]:[old,entry],seen=new Set(first.items.map(v=>v.id));
+      out[k]={time:first.time,items:[...first.items,...second.items.filter(v=>!seen.has(v.id))].slice(0,MAX_POOL)};
+    }
+    return out;
   }
   // One limiter per content document, shared across overlapping generations.
   function createLimiter(max=2){
@@ -320,11 +344,12 @@
     return (fn,signal)=>new Promise((resolve,reject)=>{queue.push({fn,signal,resolve,reject});pump();});
   }
   function neededSources(s){
-    return ['subs','history','similar','random'].filter(k=>k==='subs'?s.subsPct>0||s.similarPct>0&&!likeSeed(s.category):k==='history'?s.useHistory&&(s.subsPct+s.similarPct+s.randomPct)>0:k==='similar'?s.similarPct>0:s.randomPct>0);
+    // Signed out, subscriptions and history only redirect, so never ask for them.
+    return ['subs','history','similar','random'].filter(k=>s.signedOut&&(k==='subs'||k==='history')?false:k==='subs'?s.subsPct>0||s.similarPct>0&&!likeSeed(s.category):k==='history'?s.useHistory&&(s.subsPct+s.similarPct+s.randomPct)>0:k==='similar'?s.similarPct>0:s.randomPct>0);
   }
   function cachedSources(cache,s,allowStale=false){
     const out={subs:[],history:[],similar:[],random:[]};
-    for(const k of neededSources(s))if(allowStale?cacheUsable(cache.get(k),k,s.useHistory):cacheFresh(cache.get(k)))out[k]=cache.get(k).items;
+    for(const k of neededSources(s))if(allowStale?cacheUsable(cache.get(k),k,s.useHistory):cacheFresh(cache.get(k),k))out[k]=cache.get(k).items;
     return out;
   }
   async function settle(tasks){
@@ -332,24 +357,34 @@
     const failure=results.find(r=>r.status==='rejected');if(failure)throw failure.reason;
   }
   const pickN=(arr,n)=>shuffle(arr).slice(0,n);
-  async function acquireSources(s,{cache,recent,seen=null,seedHistory,likedSeeds=new Set(),signal,metrics,read,readRelated,nextSearch,limited,onSource=()=>{}}, {cachedOnly=false,allowStale=false,extend=false,targets=[],historyOnly=false,excluded=new Set()}={}) {
+  /* Collect candidates with as few requests as possible. Saved videos are used
+   * first. Each source then asks for one page at a time, and only while it is
+   * short, up to "most" pages for the whole operation.
+   *   extend   add pages for "targets" because the saved videos ran out
+   *   refresh  ask for something new even though enough is saved
+   * Returns {out, warnings, limited}: what is available even if a limit was hit. */
+  const MOST_PAGES=3;
+  async function acquireSources(s,{cache,recent,seen=null,seedHistory,likedSeeds=new Set(),signal,metrics,read,readRelated,nextSearch,limited,onSource=()=>{}}, {cachedOnly=false,allowStale=false,extend=false,targets=[],historyOnly=false,excluded=new Set(),refresh=false,most=MOST_PAGES,satisfied=null}={}) {
     const out=cachedSources(cache,s,cachedOnly&&allowStale), warnings=[],needed=neededSources(s), attempts={similar:0,random:0};
     const like=likeSeed(s.category);
+    let pagesLeft=most;
     const failed=new Set(),isBlocked=blockFilter(s),allowed=allowFilter(s);
     const recentIds=seen||new Set([...recent].filter(([,t])=>Date.now()-t<RECENT_TTL).map(([id])=>id));
     for(const k of needed){
-      const fresh=cacheFresh(cache.get(k)),usable=cachedOnly&&allowStale&&cacheUsable(cache.get(k),k,s.useHistory);
+      const fresh=cacheFresh(cache.get(k),k),usable=cachedOnly&&allowStale&&cacheUsable(cache.get(k),k,s.useHistory);
       if(fresh||usable){metrics.cacheHits++;onSource(k,out,fresh?'cache':'stale');}
     }
-    if(cachedOnly){for(const k of needed)if(!(allowStale?cacheUsable(cache.get(k),k,s.useHistory):cacheFresh(cache.get(k))))warnings.push(k+' not cached');return {out,warnings};}
+    if(cachedOnly){for(const k of needed)if(!(allowStale?cacheUsable(cache.get(k),k,s.useHistory):cacheFresh(cache.get(k),k)))warnings.push(k+' not cached');return {out,warnings};}
     const wanted=k=>needed.includes(k)&&(!historyOnly||k==='history')&&(!extend||targets.includes(k)||(k==='subs'&&targets.includes('similar'))||(k==='history'&&targets.length>0));
     function merge(k,items,append){
       const old=append?out[k]:[],seen=new Set(),merged=[];
-      for(const v of [...old.filter(v=>!excluded.has(v.id)),...items,...old])if(!seen.has(v.id)){seen.add(v.id);merged.push(v);}
-      out[k]=merged.slice(0,k==='history'?40:160);
-      cache.set(k,{items:out[k],time:append&&old.length?cache.get(k).time:Date.now()});
+      // Videos already shown make room for new ones.
+      const unseen=v=>!excluded.has(v.id)&&!recentIds.has(v.id);
+      for(const v of [...old.filter(unseen),...items,...old])if(!seen.has(v.id)){seen.add(v.id);merged.push(v);}
+      out[k]=merged.slice(0,k==='history'?40:MAX_POOL);
+      cache.set(k,{items:out[k],time:Date.now()});
     }
-    const wrote=new Set();let stopped=false;
+    const wrote=new Set();let stopped=null;
     async function get(k,fn,append=false){
       if(signal.aborted)throw new Error('Cancelled');
       let items;
@@ -358,43 +393,45 @@
         if(!signal.aborted)onSource(k,out,'error');
         if(signal.aborted)throw err;
         // Keep pages that arrived before a limit, but ask for nothing more.
-        if(limited(err)){if(!wrote.has(k))throw err;stopped=true;return false;}
+        if(limited(err)){stopped=err;return false;}
         warnings.push(k+' unavailable');failed.add(k);return false;}
       // Parallel pages of one source add to each other, whichever arrives first.
       merge(k,items,append||wrote.has(k));wrote.add(k);onSource(k,out,'network');return true;
     }
-    async function base(k,path,limit){if(wanted(k)&&!cacheFresh(cache.get(k)))await get(k,async()=>{const items=await read(path,limit,k);return k==='history'?items.map(v=>({id:v.id})):items;});}
+    async function base(k,path,limit){if(wanted(k)&&(!cacheFresh(cache.get(k),k)||refresh&&Date.now()-cache.get(k).time>REFRESH_TTL))await get(k,async()=>{const items=await read(path,limit,k);return k==='history'?items.map(v=>({id:v.id})):items;});}
     function seeds(){
       if(like){
         // Start from the chosen video, then widen through its own related videos.
         if(!attempts.similar&&(!extend||!out.similar.length))return [like];
         return pickN(out.similar.filter(v=>!isBlocked(v)&&!seedHistory.has(v.id)).slice(0,12),1).map(v=>v.id);
       }
+      if(s.signedOut&&!out.subs.length)return pickN(out.random.filter(v=>!isBlocked(v)&&!seedHistory.has(v.id)).slice(0,12),1).map(v=>v.id);
       const history=out.history.slice(0,15).filter(v=>!seedHistory.has(v.id)&&!isBlocked(v));
       const subs=out.subs.filter(v=>!isBlocked(v)&&!s.taste?.avoid(v)).slice(0,40).filter(v=>!seedHistory.has(v.id));
       const h=pickN(history,3),b=pickN(subs,4);
       return [...new Set((attempts.similar%2?[...b,...h]:[...h,...b]).map(v=>v.id))];
     }
-    // One related page per feed may start from a liked video.
+    // Some related pages start from a liked video.
     function likedSeed(others){
       if(like||!s.taste)return null;
       const unused=s.taste.seeds.filter(v=>!likedSeeds.has(v.id)&&!seedHistory.has(v.id)&&!isBlocked(v)).slice(0,20);
-      if(!unused.length||others.length&&(pages('similar')>1?attempts.similar!==1:Math.random()>=0.4))return null;
+      if(!unused.length||others.length&&Math.random()>=0.4)return null;
       return pickN(unused,1)[0];
     }
     async function one(k){
       if(signal.aborted)throw new Error('Cancelled');
-      const append=attempts[k]>0||extend||cacheFresh(cache.get(k));
+      if(stopped||pagesLeft<=0)return false;
+      const append=attempts[k]>0||extend||refresh||cacheFresh(cache.get(k),k);
       let id,liked=null;
       if(k==='similar'){
         let pool=seeds();
         if((liked=likedSeed(pool))){likedSeeds.add(liked.id);pool=[liked.id];}
-       if(!pool.length&&!extend&&!attempts[k]){seedHistory.clear();pool=seeds();}
-        id=pool[0];if(!id){if(!extend&&!attempts[k]){merge(k,[],false);onSource(k,out,'empty');}return false;}
+        if(!pool.length&&!extend&&!attempts[k]){seedHistory.clear();pool=seeds();}
+        id=pool[0];if(!id){if(!extend&&!attempts[k]&&!out[k].length){merge(k,[],false);onSource(k,out,'empty');}return false;}
         seedHistory.add(id);
       }
-      attempts[k]++;
-      return get(k,async()=>{
+      attempts[k]++;pagesLeft--;
+      const arrived=await get(k,async()=>{
         // Keep YouTube's order on each page; ranking uses it as a relevance signal.
         if(k==='random'){
           const {query,topic,category,interest,reason,near}=nextSearch();
@@ -402,32 +439,40 @@
           const items=await read('/results?search_query='+encodeURIComponent(query),60,'random');
           return (category==='Music'?items.filter(isSong):items).filter(allowed).slice(0,24).map((v,rank)=>({...v,why,topic,rank}));
         }
-        const title=[...out.subs,...out.similar].find(v=>v.id===id)?.title;
+        const title=[...out.subs,...out.similar,...(s.signedOut?out.random:[])].find(v=>v.id===id)?.title;
         const why=id===like?'':liked?'Because you liked “'+liked.title+'”':title?'Because of “'+title+'”':out.history.some(v=>v.id===id)?'From your watch history':'';
         return (await readRelated(id)).filter(v=>v.id!==like).map((v,rank)=>({...v,why,topic:id===like?'':T.seedTopic(id),rank}));
       },append);
+      // A starting video that was never used can be tried again later.
+      if(!arrived&&stopped&&id){seedHistory.delete(id);if(liked)likedSeeds.delete(id);}
+      return arrived;
     }
-    // Start independent requests together. Related videos only depend on seed pools.
-    const bases=settle([s.subsPct>0||!cacheFresh(cache.get('similar'))||extend?base('subs','/feed/subscriptions',160):Promise.resolve(),base('history','/feed/history',40)]);
-    // Request the pages a quota needs together, each on a different topic. Unused
-    // videos stay in the pool and supply later batches without new requests.
-    const quota=quotas(weights(s),s.total);
-    const pages=k=>Math.min(extend?2:4,k==='random'?R.searchPages(quota[k]):like?1:R.relatedPages(quota[k]));
-    const initial=k=>wanted(k)&&(extend||!cacheFresh(cache.get(k)))?settle(Array.from({length:pages(k)},()=>one(k))):Promise.resolve();
-    const random=initial('random'), similar=bases.then(()=>initial('similar'));
-    await settle([random,similar]);
-    // Ask for another page only when the quota or creator diversity is short.
-    // Fresh cached pools are not automatically expanded on an ordinary cache hit.
-    const max=extend?2:4;
-    for(let round=1;round<max&&!stopped;round++){
-      const keys=['similar','random'].filter(k=>wanted(k)&&!failed.has(k)&&attempts[k]>0&&attempts[k]<max&&needsMore(out,s,k,excluded,recentIds));
-      if(!keys.length)break;
-      const results=await Promise.allSettled(keys.map(one));
-      const failure=results.find(r=>r.status==='rejected');if(failure)throw failure.reason;
-      if(results.every(r=>!r.value))break;
-    }
+    const short=k=>wanted(k)&&!failed.has(k)&&needsMore(out,s,k,excluded,recentIds,!extend);
+    const bases=()=>settle([s.subsPct>0||extend||refresh||short('similar')?base('subs','/feed/subscriptions',160):Promise.resolve(),base('history','/feed/history',40)]);
+    if(extend){
+      // Load more: one page, then another only if that was not enough. The caller
+      // can judge by the batch it would really show: a count also includes videos
+      // that the mix leaves out, such as near-identical titles.
+      await bases();
+      const order=targets.filter(k=>k==='similar'||k==='random');
+      for(let i=0;order.length&&i<most&&!stopped&&!(satisfied?satisfied(out):enough(out,s,excluded,recentIds));i++){
+        const k=order[i%order.length];if(!await one(k)&&!stopped){order.splice(order.indexOf(k),1);i--;}
+      }
+    }else if(!historyOnly){
+      // The subscription list and the first search do not depend on each other.
+      // Related videos need a video to start from, and come next.
+      const start=k=>refresh?wanted(k)&&one(k):short(k)&&one(k),random=start('random'),ready=bases();
+      await settle([random,ready]);
+      if(!stopped)await start('similar');
+      for(let round=1;round<most&&!stopped;round++){
+        const k=['random','similar'].find(x=>attempts[x]<2&&short(x));
+        if(!k||!await one(k))break;
+      }
+    }else await bases();
+    // While requests are not possible, older saved videos are better than none.
+    if(stopped)for(const k of needed)if(!out[k].length&&cacheUsable(cache.get(k),k,s.useHistory))out[k]=cache.get(k).items;
     for(const k of needed)if(!out[k].length&&!warnings.some(w=>w.startsWith(k+' ')))warnings.push(k+' unavailable or empty');
-    return {out,warnings:[...new Set(warnings)]};
+    return {out,warnings:[...new Set(warnings)],limited:stopped};
   }
   function cleanState(raw={},now=Date.now(),useHistory=false){
     const cache={};
@@ -450,7 +495,7 @@
     const recent=(Array.isArray(raw.recent)?raw.recent:[]).filter(pair=>Array.isArray(pair)&&validId(pair[0])&&Number.isFinite(pair[1])&&pair[1]<=now&&now-pair[1]<RECENT_TTL).sort((a,b)=>a[1]-b[1]).slice(-500);
     const strings=(a,n)=>Array.isArray(a)?[...new Set(a.filter(x=>typeof x==='string'&&x.length<=100))].slice(-n):[];
     const past=t=>Number.isFinite(t)&&t>=0&&t<=now?t:0;
-    return {cache,recent,category:typeof raw.category==='string'&&raw.category.length<=40?raw.category:'All',view:cleanView(raw.view,now),like:cleanLike(raw.like),topics:strings(raw.topics,T.MAX_SEARCH_HISTORY),likedSeeds:strings(raw.likedSeeds,100).filter(validId),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt),blockedUntil:Number.isFinite(raw.blockedUntil)&&raw.blockedUntil>now?Math.min(raw.blockedUntil,now+60000):0};
+    return {cache,recent,category:typeof raw.category==='string'&&raw.category.length<=40?raw.category:'All',view:cleanView(raw.view,now),like:cleanLike(raw.like),topics:strings(raw.topics,T.MAX_SEARCH_HISTORY),likedSeeds:strings(raw.likedSeeds,100).filter(validId),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt)};
   }
   // New lockup renderers put duration in thumbnail badges rather than metadata.
   // Only inspect thumbnail badge objects, never titles or view counts.
@@ -487,7 +532,7 @@
     }
     throw new Error('YouTube page data unavailable');
   }
-  const api={MEMORY_CHOICES,SCHEMA,migrate,ageDays:R.ageDays,MAX_OPENED,likeSeed,findChannelId,channelId,cleanLike,MAX_HIDDEN,MAX_CHANNELS,MAX_WORDS,BLOCK_KEYS,fold,blockFilter,allowFilter,BUILTIN_CATEGORIES,MAX_CUSTOM,customCategories,categories,categoryName,categorySettings,discoveryScope,scopedCache,isSong,progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
+  const api={MEMORY_CHOICES,SCHEMA,migrate,ageDays:R.ageDays,MAX_OPENED,likeSeed,findChannelId,channelId,cleanLike,MAX_HIDDEN,MAX_CHANNELS,MAX_WORDS,BLOCK_KEYS,fold,blockFilter,allowFilter,BUILTIN_CATEGORIES,MAX_CUSTOM,customCategories,categories,categoryName,categorySettings,discoveryScope,scopedCache,isSong,progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,available,enough,mergePools,POOL_TTL,MAX_POOL,REFRESH_TTL,MOST_PAGES,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else globalThis.MixFeedEngine=api;
 })();

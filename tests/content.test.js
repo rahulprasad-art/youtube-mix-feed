@@ -3,7 +3,7 @@
 const test=require('node:test');const assert=require('node:assert/strict');const vm=require('node:vm');const fs=require('node:fs');const path=require('node:path');const {webcrypto}=require('node:crypto');
 const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../extension/manifest.json'),'utf8'));
 const scripts=manifest.content_scripts[0].js.map(f=>fs.readFileSync(path.join(__dirname,'../extension',f),'utf8'));
-const P=require('../extension/preferences');
+const P=require('../extension/preferences'),N=require('../extension/network');
 const wait=async(pred)=>{for(let i=0;i<200;i++){if(pred())return;await new Promise(r=>setTimeout(r,5));}assert.fail('timed out waiting for fixture');};
 class FakeNode{
   constructor(tag='text'){this.tag=tag;this.children=[];this.parentElement=null;this.attrs={};this.className='';this.listeners={};this.textContent='';this.root=false;this.dataset={};this.classList={contains:c=>this.className.split(' ').includes(c),add:c=>{if(!this.classList.contains(c))this.className+=' '+c;},remove:c=>{this.className=this.className.split(' ').filter(x=>x!==c).join(' ');}};}
@@ -23,17 +23,18 @@ class FakeNode{
   querySelectorAll(sel){const out=[];for(const c of this.children){if(c.match(sel))out.push(c);out.push(...c.querySelectorAll(sel));}return out;}
   querySelector(sel){return this.querySelectorAll(sel)[0]||null;}
 }
-function harness({mount=false,holdRelated=false,useHistory=false,enabled=true,knownAccount=true,initialState={},holdSubs=false,overlap=false,unique=false,extraSettings={},prefs={},memory={}}={}){
+function harness({mount=false,holdRelated=false,useHistory=false,enabled=true,knownAccount=true,initialState={},holdSubs=false,overlap=false,unique=false,extraSettings={},prefs={},memory={},signedOut=false,cooldown=null,network={}}={}){
   const profile={prefs:P.cleanPrefs(prefs),memory:P.cleanMemory(memory)};
   const root=new FakeNode('html');root.root=true;const app=new FakeNode('ytd-app');root.append(app);const parent=new FakeNode('home-parent');app.append(parent);const grid=new FakeNode('grid');if(mount)parent.append(grid);
-  let failHeld=false,observer,rateLimit=false,failSave=false,redirect=false,hangClaim=false,offline=false,now=Date.now(),state=structuredClone(initialState),releaseRelated,relatedStarted=false,requests=[],logs=[],messages=[],releaseSubs;let gate=new Promise(r=>releaseRelated=r);const subsGate=new Promise(r=>releaseSubs=r);
-  const settings={enabled,useHistory,...extraSettings},listeners=[];const change=async values=>{const changes=Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{oldValue:settings[k],newValue}]));Object.assign(settings,structuredClone(values));for(const fn of listeners)fn(changes,'local');};const win=new FakeNode('window');win.scrollY=0;win.innerHeight=800;win.scrollTo=()=>{};
+  let failHeld=false,observer,rateLimit=false,failSave=false,redirect=false,hangClaim=false,offline=false,now=Date.now(),state=structuredClone(initialState),releaseRelated,relatedStarted=false,requests=[],logs=[],messages=[],releaseSubs;const refused=[];let challenge=false,headers={};let gate=new Promise(r=>releaseRelated=r);const subsGate=new Promise(r=>releaseSubs=r);
+  let net=N.clean({...network,...cooldown},now);const settings={enabled,useHistory,...(cooldown?{'mixfeed:network':cooldown}:{}),...extraSettings},listeners=[];const change=async values=>{const changes=Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{oldValue:settings[k],newValue}]));Object.assign(settings,structuredClone(values));for(const fn of listeners)fn(changes,'local');};const win=new FakeNode('window');win.scrollY=0;win.innerHeight=800;win.scrollTo=()=>{};
   const doc=new FakeNode('document');doc.documentElement=root;doc.hidden=false;doc.createElement=t=>new FakeNode(t);doc.createTextNode=t=>{const n=new FakeNode();n.textContent=t;return n;};
-  const masthead={querySelector:s=>s==='#avatar-btn img'||!knownAccount?null:{}};
+  const masthead={querySelector:s=>s==='#avatar-btn img'?signedOut?null:{getAttribute:()=>knownAccount===null?null:knownAccount?'https://yt3.ggpht.com/a-/tester=s88':'https://example.com/picture'}:signedOut?{}:null};
   doc.querySelector=s=>s==='ytd-app'?app:s==='ytd-masthead'?masthead:s.startsWith('ytd-browse')?(grid.isConnected?grid:null):root.querySelector(s);
-  const browser={storage:{local:{get:async defaults=>({...defaults,...settings}),set:async values=>{if(failSave)throw new Error('full');await change(values);}},onChanged:{addListener:fn=>listeners.push(fn)}},runtime:{sendMessage:async msg=>{messages.push(msg);if(hangClaim)return new Promise(()=>{});if(msg.account?.startsWith('unknown:'))return {ok:true,transient:true,state:{}};if(msg.type==='claim')return {ok:true,state:structuredClone(state),profile:{id:'guest',prefs:structuredClone(profile.prefs),memory:structuredClone(profile.memory)}};if(msg.type==='feedback'){if(failSave)return {ok:false};profile.prefs=P.change(profile.prefs,structuredClone(msg.change));return {ok:true,prefs:structuredClone(profile.prefs)};}if(msg.type==='shown')profile.memory=P.addShown(profile.memory,msg.ids);if(msg.type==='opened')profile.memory=P.addOpened(profile.memory,msg.id);if(msg.type==='save')state=structuredClone(msg.state);return {ok:true};}}};
-  const renderers=(start,count)=>Array.from({length:count},(_,i)=>({videoRenderer:{videoId:String(start+i).padStart(11,'0'),title:{simpleText:'Video '+(start+i)},ownerText:{simpleText:'Creator '+(start+i)}}}));
-  const fetch=async url=>{const u=new URL(url);requests.push(u.pathname);if(offline)throw new TypeError('NetworkError');if(rateLimit)return {ok:false,status:429};if(redirect&&u.pathname!=='/feed/subscriptions')return {ok:false,status:0,type:'opaqueredirect'};let data;
+  const browser={storage:{local:{get:async defaults=>({...defaults,...settings}),set:async values=>{if(failSave)throw new Error('full');await change(values);}},onChanged:{addListener:fn=>listeners.push(fn)}},runtime:{sendMessage:async msg=>{messages.push(msg);if(hangClaim)return new Promise(()=>{});if(msg.type==='permit'){if(!settings.enabled)return {ok:false,reason:'off',wait:0};const {state:next,...answer}=N.permit(net,now,{background:msg.background});net=next;if(!answer.ok)refused.push(answer.reason);return answer;}if(msg.type==='network'){net=msg.outcome==='limited'?N.onLimit(net,now,msg.retryAfter):N.onSuccess(net,now);const {requests:_,...saved}=net;await change({'mixfeed:network':saved});return {ok:true,until:net.until};}if(msg.account?.startsWith('unknown:'))return {ok:true,transient:true,state:{}};if(msg.type==='claim')return {ok:true,state:structuredClone(state),profile:{id:'guest',prefs:structuredClone(profile.prefs),memory:structuredClone(profile.memory)}};if(msg.type==='feedback'){if(failSave)return {ok:false};profile.prefs=P.change(profile.prefs,structuredClone(msg.change));return {ok:true,prefs:structuredClone(profile.prefs)};}if(msg.type==='shown')profile.memory=P.addShown(profile.memory,msg.ids);if(msg.type==='opened')profile.memory=P.addOpened(profile.memory,msg.id);if(msg.type==='save')state=structuredClone(msg.state);return {ok:true};}}};
+  // Channels ending in "- Topic" pass the Music filter, whichever search is drawn.
+  const renderers=(start,count)=>Array.from({length:count},(_,i)=>({videoRenderer:{videoId:String(start+i).padStart(11,'0'),title:{simpleText:'Video '+(start+i)},ownerText:{simpleText:'Creator '+(start+i)+' - Topic'}}}));
+  const fetch=async url=>{const u=new URL(url);requests.push(u.pathname);if(offline)throw new TypeError('NetworkError');if(rateLimit)return {ok:false,status:429,headers:{get:k=>headers[k]??null}};if(challenge)return {ok:true,status:200,headers:{get:()=>null},text:async()=>'<html><body>Our systems have detected unusual traffic from your computer network.<form id="captcha-form"></form></body></html>'};if(redirect&&u.pathname!=='/feed/subscriptions')return {ok:false,status:0,type:'opaqueredirect'};let data;
     if(u.pathname==='/watch'){relatedStarted=true;if(holdRelated)await gate;if(failHeld)throw new TypeError('NetworkError');data={contents:{twoColumnWatchNextResults:{secondaryResults:renderers(100,30)}}};}
     else if(u.pathname==='/feed/subscriptions'){if(holdSubs)await subsGate;data={contents:renderers(1,40)};}
     else if(u.pathname==='/feed/history')data={contents:renderers(900,40)};
@@ -45,7 +46,7 @@ function harness({mount=false,holdRelated=false,useHistory=false,enabled=true,kn
   const location={pathname:'/'};
   const ctx=vm.createContext({document:doc,window:win,Node:FakeNode,browser,location,crypto:webcrypto,Date:DateMock,URL,TextEncoder,AbortController,performance,fetch,console:{debug:(...args)=>logs.push(args[1])},setTimeout,clearTimeout,requestAnimationFrame:fn=>setTimeout(fn,0),cancelAnimationFrame:clearTimeout,MutationObserver:class{constructor(cb){observer=cb;}observe(){}disconnect(){}}});
   for(const script of scripts)vm.runInContext(script,ctx);
-  return {profile,requests,logs,messages,rateLimit:on=>{rateLimit=on;},failSaves:()=>{failSave=true;},redirects:on=>{redirect=on;},hang:on=>{hangClaim=on;},offline:on=>{offline=on;},settings,change,scroll:()=>win.emit('scroll'),now:()=>now,releaseRelated:()=>releaseRelated(),failRelated:()=>{failHeld=true;releaseRelated();},releaseSubs,holdRelated:()=>{holdRelated=true;relatedStarted=false;gate=new Promise(r=>releaseRelated=r);},recognize:()=>{knownAccount=true;observer();},relatedStarted:()=>relatedStarted,attach:()=>{parent.append(grid);observer();},moveGridBeforeBox:()=>{parent.insertBefore(grid,root.querySelector('#mixfeed'));observer();},isBoxBeforeGrid:()=>grid.previousElementSibling===root.querySelector('#mixfeed'),box:()=>root.querySelector('#mixfeed'),cards:()=>root.querySelectorAll('.mf-card'),state:()=>state,advance:ms=>{now+=ms;},close:()=>{location.pathname='/watch';doc.emit('yt-navigate-start');win.emit('pagehide');}};
+  return {refused,net:()=>net,challenges:on=>{challenge=on;},retryAfter:v=>{headers={'retry-after':v};},hide:on=>{doc.hidden=on;doc.emit('visibilitychange');},profile,requests,logs,messages,rateLimit:on=>{rateLimit=on;},failSaves:()=>{failSave=true;},redirects:on=>{redirect=on;},hang:on=>{hangClaim=on;},offline:on=>{offline=on;},settings,change,scroll:()=>win.emit('scroll'),now:()=>now,releaseRelated:()=>releaseRelated(),failRelated:()=>{failHeld=true;releaseRelated();},releaseSubs,holdRelated:()=>{holdRelated=true;relatedStarted=false;gate=new Promise(r=>releaseRelated=r);},recognize:()=>{knownAccount=true;observer();},relatedStarted:()=>relatedStarted,attach:()=>{parent.append(grid);observer();},moveGridBeforeBox:()=>{parent.insertBefore(grid,root.querySelector('#mixfeed'));observer();},isBoxBeforeGrid:()=>grid.previousElementSibling===root.querySelector('#mixfeed'),box:()=>root.querySelector('#mixfeed'),cards:()=>root.querySelectorAll('.mf-card'),state:()=>state,advance:ms=>{now+=ms;},close:()=>{location.pathname='/watch';doc.emit('yt-navigate-start');win.emit('pagehide');}};
 }
 test('content script fetches before grid mount and paints independent sources before related completes',async()=>{
   const f=harness({holdRelated:true});try{
@@ -54,14 +55,14 @@ test('content script fetches before grid mount and paints independent sources be
     // Allow time for the measurement to distinguish partial and complete DOM insertion.
     await new Promise(r=>setTimeout(r,15));f.releaseRelated();await wait(()=>f.logs.length===1);
     const m=f.logs[0];assert.equal(f.cards().length,24);assert(early.every(c=>f.cards().includes(c)));assert.equal(new Set(f.cards().map(c=>c.dataset.videoId)).size,24);
-    assert(m.firstCardsMs<m.completeFeedMs);assert(m.mountMs<=m.firstCardsMs);assert(m.networkActiveMs<=m.elapsedMs+1);assert.equal(m.requests,5);assert.equal(m.requestTimings.length,5);assert(m.sourceTimings.subs.lastSettledMs<m.sourceTimings.similar.lastSettledMs);assert(m.requestTimings.every(r=>r.networkMs>=0&&r.queueWaitMs>=0));assert(!('requestMs' in m));
+    assert(m.firstCardsMs<m.completeFeedMs);assert(m.mountMs<=m.firstCardsMs);assert(m.networkActiveMs<=m.elapsedMs+1);assert.equal(m.requests,3);assert.equal(m.requestTimings.length,3);assert(m.sourceTimings.subs.lastSettledMs<m.sourceTimings.similar.lastSettledMs);assert(m.requestTimings.every(r=>r.networkMs>=0&&r.queueWaitMs>=0));assert(!('requestMs' in m));
     assert.equal(f.state().view.items.length,24);
   }finally{f.releaseRelated();f.close();}
 });
-test('stale Shuffle paints cached cards and reports revalidation separately',async()=>{
+test('Shuffle uses saved videos, even older ones, and requests nothing',async()=>{
   const f=harness({mount:true});try{
-    await wait(()=>f.logs.length===1);f.advance(11*60*1000);const shuffle=f.box().querySelectorAll('button[data-mixfeed-action]').find(b=>b.attrs['data-mixfeed-action']==='shuffle');shuffle.emit('click');await wait(()=>f.logs.some(m=>m.mode==='revalidation'));
-    const m=f.logs.find(m=>m.mode==='shuffle'),bg=f.logs.find(m=>m.mode==='revalidation');assert.equal(m.requests,0);assert.equal(m.cacheHits,3);assert.equal(f.cards().length,24);assert(bg.requests>=3);assert.equal(bg.parentMode,'shuffle');assert.equal(m.firstCardsMs,m.completeFeedMs);assert.equal(m.sourceTimings.subs.lastResult,'stale');
+    await wait(()=>f.logs.length===1);const sent=f.requests.length;f.advance(31*60*1000);button(f,'shuffle').emit('click');await wait(()=>f.logs.length===2);await tick();
+    const m=f.logs[1];assert.equal(m.requests,0);assert.equal(m.cacheHits,3);assert.equal(f.cards().length,24);assert.equal(m.sourceTimings.subs.lastResult,'stale');assert.equal(f.requests.length,sent);assert.equal(f.logs.length,2);
   }finally{f.close();}
 });
 test('history-enabled feed waits for the full selection before painting cards',async()=>{
@@ -71,49 +72,46 @@ test('history-enabled feed waits for the full selection before painting cards',a
 });
 
 test('early acquisition is cancelled on navigation and cannot mount stale cards',async()=>{
-  const f=harness({holdRelated:true});try{await wait(()=>f.relatedStarted());f.close();f.releaseRelated();await wait(()=>f.logs.length===1);assert.equal(f.cards().length,0);assert.equal(f.logs[0].cancelled,true);assert.equal(f.logs[0].firstCardsMs,null);assert.equal(f.state().view,undefined);}finally{f.releaseRelated();f.close();}
+  const f=harness({holdRelated:true});try{await wait(()=>f.relatedStarted());f.close();f.releaseRelated();await wait(()=>f.logs.length===1);assert.equal(f.cards().length,0);assert.equal(f.logs[0].cancelled,true);assert.equal(f.logs[0].firstCardsMs,null);assert(!f.state().view);assert(f.state().cache.subs,'pages that arrived are kept');}finally{f.releaseRelated();f.close();}
 });
 test('disabled or unidentified early startup sends no requests before eligibility',async()=>{
   const disabled=harness({mount:true,enabled:false}),unknown=harness({knownAccount:false});try{await new Promise(r=>setTimeout(r,25));assert.equal(disabled.requests.length,0);assert.equal(unknown.requests.length,0);unknown.attach();await wait(()=>unknown.logs.length===1);assert.equal(unknown.cards().length,24);}finally{disabled.close();unknown.close();}
 });
 
-test('stale Shuffle releases controls while revalidation is pending and newer actions cancel old job',async()=>{
-  const f=harness({mount:true});try{
-    await wait(()=>f.logs.length===1);f.advance(11*60*1000);f.holdRelated();
-    const buttons=f.box().querySelectorAll('button[data-mixfeed-action]'),shuffle=buttons.find(b=>b.attrs['data-mixfeed-action']==='shuffle');
-    shuffle.emit('click');await wait(()=>f.relatedStarted());assert(f.logs.some(m=>m.mode==='shuffle'));assert(buttons.every(b=>!b.disabled));assert.equal(f.box().attrs['aria-busy'],'false');
-    shuffle.emit('click');await wait(()=>f.logs.filter(m=>m.mode==='shuffle').length===2);const newView=f.state().view.id;assert(buttons.every(b=>!b.disabled));
-    f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='revalidation'&&m.cancelled));await wait(()=>f.logs.some(m=>m.mode==='revalidation'&&!m.cancelled));assert.equal(f.state().view.id,newView);assert(buttons.every(b=>!b.disabled));
-  }finally{f.releaseRelated();f.close();}
+test('an old subscription list is shown at once and renewed with one request that never holds up the controls',async()=>{
+  const first=harness({mount:true});let state;try{await wait(()=>first.logs.length===1);state=structuredClone(first.state());}finally{first.close();}
+  state.cache.subs.time-=31*60*1000;state.view=null;
+  const f=harness({mount:true,holdSubs:true,initialState:state});try{
+    await wait(()=>f.requests.length===1);assert.deepEqual(f.requests,['/feed/subscriptions']);assert.equal(f.cards().length,24);assert(!button(f,'shuffle').disabled);assert.equal(f.box().attrs['aria-busy'],'false');
+    button(f,'shuffle').emit('click');await wait(()=>f.logs.some(m=>m.mode==='shuffle'));f.releaseSubs();await wait(()=>f.logs.some(m=>m.mode==='revalidation'&&m.cancelled));assert(!button(f,'shuffle').disabled);
+  }finally{f.releaseSubs();f.close();}
 });
 test('delayed account marker restores known view without a transient claim or fetch',async()=>{
   const first=harness({mount:true});let state;try{await wait(()=>first.logs.length===1);state=first.state();}finally{first.close();}
-  const f=harness({mount:true,knownAccount:false,initialState:state});try{
+  const f=harness({mount:true,knownAccount:null,initialState:state});try{
     await new Promise(r=>setTimeout(r,25));assert.equal(f.messages.length,0);assert.equal(f.requests.length,0);f.recognize();await wait(()=>f.logs.length===1);
     assert.equal(f.logs[0].restoredView,true);assert.equal(f.requests.length,0);assert.deepEqual(f.cards().map(c=>c.dataset.videoId),state.view.items.map(v=>v.id));
   }finally{f.close();}
 });
 test('unrecognized fallback uses document memory and never persists a lease',async()=>{
-  const f=harness({mount:true,knownAccount:false});try{await wait(()=>f.logs.length===1);assert.equal(f.cards().length,24);assert(f.messages.every(m=>m.type==='claim'));assert.equal(f.state().view,undefined);const shuffle=f.box().querySelectorAll('button[data-mixfeed-action]').find(b=>b.attrs['data-mixfeed-action']==='shuffle');shuffle.emit('click');await wait(()=>f.logs.length===2);assert.equal(f.logs[1].requests,0);assert.equal(f.logs[1].cacheHits,3);assert(f.messages.every(m=>m.type==='claim'));}finally{f.close();}
+  const f=harness({mount:true,knownAccount:false});try{await wait(()=>f.logs.length===1);assert.equal(f.cards().length,24);assert(f.messages.every(m=>m.type==='claim'||m.type==='permit'));assert.equal(f.state().view,undefined);const shuffle=f.box().querySelectorAll('button[data-mixfeed-action]').find(b=>b.attrs['data-mixfeed-action']==='shuffle');shuffle.emit('click');await wait(()=>f.logs.length===2);assert.equal(f.logs[1].requests,0);assert.equal(f.logs[1].cacheHits,3);assert(f.messages.every(m=>m.type==='claim'||m.type==='permit'));}finally{f.close();}
 });
 test('discovery waits for pending subscriptions before painting overlapping IDs',async()=>{
   const f=harness({mount:true,holdSubs:true,overlap:true});try{await wait(()=>f.requests.includes('/results'));await new Promise(r=>setTimeout(r,25));assert.equal(f.cards().length,0);f.releaseSubs();await wait(()=>f.logs.length===1);assert(f.cards().length>0);assert(f.state().view.items.every(v=>v.src!=='random'||Number(v.id)>40));}finally{f.releaseSubs();f.close();}
 });
-test('restored and cached initial loads release buttons during revalidation',async()=>{
+test('returning to a feed, and opening another tab, request nothing',async()=>{
   const first=harness({mount:true});let state;try{await wait(()=>first.logs.length===1);state=first.state();}finally{first.close();}
   for(const restored of [true,false]){
-    const old=structuredClone(state);for(const entry of Object.values(old.cache))entry.time-=11*60*1000;if(!restored)old.view=null;
-    const f=harness({mount:true,holdRelated:true,initialState:old});try{await wait(()=>f.relatedStarted());assert(f.logs.some(m=>m.mode==='initial'&&m.restoredView===restored));assert.equal(f.cards().length,24);assert(f.box().querySelectorAll('button[data-mixfeed-action]').every(b=>!b.disabled));
-      const saved=f.state().view.id;f.close();f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='revalidation'&&m.cancelled));assert.equal(f.state().view.id,saved);
-    }finally{f.releaseRelated();f.close();}
+    const old=structuredClone(state);if(!restored)old.view=null;
+    const f=harness({mount:true,initialState:old});try{await wait(()=>f.logs.length===1);await tick();assert.equal(f.logs[0].restoredView,restored);assert.equal(f.cards().length,24);assert.equal(f.requests.length,0);}finally{f.close();}
   }
 });
 
 
 test('cold reload mounts the toolbar before a delayed account marker without reading saved data',async()=>{
-  const f=harness({mount:true,knownAccount:false,holdRelated:true});try{
-    await wait(()=>!!f.box());const box=f.box();const buttons=box.querySelectorAll('button');assert.equal(buttons.length,18);assert.equal(box.querySelectorAll('button[data-mixfeed-action]').length,3);assert(box.querySelectorAll('button[data-mixfeed-action]').every(b=>b.disabled));assert.equal(f.messages.length,0);assert.equal(f.requests.length,0);
-    f.recognize();await wait(()=>f.relatedStarted());assert.equal(f.box(),box);assert.equal(f.box().querySelectorAll('button').filter(b=>!b.classList.contains('mf-more')).length,18);f.releaseRelated();await wait(()=>f.logs.length===1);assert(f.box().querySelectorAll('button[data-mixfeed-action]').every(b=>!b.disabled));
+  const f=harness({mount:true,knownAccount:null,holdRelated:true});try{
+    await wait(()=>!!f.box());const box=f.box();const buttons=box.querySelectorAll('button');assert.equal(buttons.length,19);assert.equal(box.querySelectorAll('button[data-mixfeed-action]').length,3);assert(box.querySelectorAll('button[data-mixfeed-action]').every(b=>b.disabled));assert.equal(f.messages.length,0);assert.equal(f.requests.length,0);
+    f.recognize();await wait(()=>f.relatedStarted());assert.equal(f.box(),box);assert.equal(f.box().querySelectorAll('button').filter(b=>!b.classList.contains('mf-more')).length,19);f.releaseRelated();await wait(()=>f.logs.length===1);assert(f.box().querySelectorAll('button[data-mixfeed-action]').every(b=>!b.disabled));
   }finally{f.releaseRelated();f.close();}
 });
 test('toolbar reattaches before the grid when YouTube reorders siblings',async()=>{
@@ -131,19 +129,18 @@ test('category chip clears old cards, fetches only searches and saves the catego
     assert.equal(f.cards().length,24);assert.equal(f.state().category,'Gaming');assert(f.state().view.items.every(v=>v.src==='random'));
   }finally{f.close();}
 });
-test('switching category during a cooldown sends nothing and does not extend the cooldown',async()=>{
+test('a limit met while changing topic brings back the previous feed and pauses everything',async()=>{
   const f=harness({mount:true});try{
-    await wait(()=>f.logs.length===1);
+    await wait(()=>f.logs.length===1);const before=ids(f);
     f.rateLimit(true);chip(f,'Gaming').emit('click');await wait(()=>f.logs.length===2);
-    const until=f.state().blockedUntil,sent=f.requests.length;assert.equal(until,f.now()+60000);
-    f.rateLimit(false);f.advance(20000);chip(f,'Science').emit('click');await wait(()=>f.logs.length===3);
-    assert.equal(f.requests.length,sent);assert.equal(f.state().blockedUntil,until);
-    // The original cooldown still ends on time.
-    f.advance(40001);chip(f,'History').emit('click');await wait(()=>f.logs.length===4);
-    assert(f.requests.length>sent);assert.equal(f.cards().length,24);
+    const until=f.net().until,sent=f.requests.length;assert.equal(until,f.now()+N.COOLDOWNS[0]);assert.deepEqual(ids(f),before);assert.equal(chip(f,'All').attrs['aria-pressed'],'true');assert.match(textOf(f.box().querySelector('.mf-toast')),/^Gaming: YouTube is limiting requests/);
+    f.rateLimit(false);f.advance(60000);chip(f,'Science').emit('click');await wait(()=>f.logs.length===3);await tick();assert.equal(f.requests.length,sent);assert.equal(f.net().until,until,'asking again does not extend it');assert.deepEqual(ids(f),before);assert.equal(f.state().category,'All');
+    assert(button(f,'refresh').disabled);assert(!button(f,'shuffle').disabled);assert.match(textOf(f.box().querySelector('.mf-cooldown')),/limiting requests from your connection\. New videos in 4:00\. Your saved videos still work/);
+    f.advance(N.COOLDOWNS[0]);chip(f,'History').emit('click');await wait(()=>f.logs.length===4);assert(f.requests.length>sent);assert.equal(f.state().category,'History');assert(f.cards().length>=16);assert.equal(f.net().probing,false);
   }finally{f.close();}
 });
 
+const button=(f,action)=>f.box().querySelectorAll('button').find(b=>b.attrs['data-mixfeed-action']===action);
 const ids=f=>f.cards().map(c=>c.dataset.videoId);
 const tick=()=>new Promise(r=>setTimeout(r,20));
 const openCard=(f,i)=>{f.cards()[i].querySelector('.mf-more').emit('click');return name=>f.cards()[i].querySelectorAll('button').find(b=>b.attrs['data-block']===name);};
@@ -158,7 +155,7 @@ test('hiding a video removes only that card, saves it, and Undo puts it back in 
 });
 test('blocked channels and words stay out of later batches, and a failed save restores the card',async()=>{
   const f=harness({mount:true});try{
-    await wait(()=>f.logs.length===1);const id=ids(f)[3],name='Creator '+Number(id);
+    await wait(()=>f.logs.length===1);const id=ids(f)[3],name='Creator '+Number(id)+' - Topic';
     openCard(f,3)('channel').emit('click');await wait(()=>f.settings.blockedChannels?.length===1);await tick();
     assert.equal(f.settings.blockedChannels[0],name);assert(!ids(f).includes(id));
     const open=openCard(f,0),word=ids(f)[0];f.cards()[0].querySelector('input').value='Video '+Number(word);f.cards()[0].querySelector('form').emit('submit',{preventDefault(){}});
@@ -231,12 +228,12 @@ test('the offer to hide the original feed is shown once and answered for good',a
 
 const more=f=>f.box().querySelectorAll('button').find(b=>b.attrs['data-mixfeed-action']==='more');
 test('nearing the end prepares the next batch once, and Load more then needs no request',async()=>{
-  const f=harness({mount:true,unique:true,extraSettings:{total:48,subsPct:0,similarPct:100,randomPct:0}});try{
+  const f=harness({mount:true,unique:true,extraSettings:{total:24,subsPct:0,similarPct:100,randomPct:0}});try{
     await wait(()=>f.logs.length===1);f.advance(4000);const before=ids(f);
     f.scroll();await wait(()=>f.logs.some(m=>m.mode==='prefetch'));const sent=f.requests.length;assert.deepEqual(ids(f),before);
     f.advance(4000);f.scroll();await new Promise(r=>setTimeout(r,300));assert.equal(f.requests.length,sent);
     more(f).emit('click');await wait(()=>f.logs.some(m=>m.mode==='more'));
-    assert.equal(f.requests.length,sent);assert(f.cards().length>=90);assert.equal(new Set(ids(f)).size,f.cards().length);assert.deepEqual(ids(f).slice(0,48),before);
+    assert.equal(f.requests.length,sent);assert(f.cards().length>=before.length+16);assert.equal(new Set(ids(f)).size,f.cards().length);assert.deepEqual(ids(f).slice(0,before.length),before);
   }finally{f.close();}
 });
 test('Load more joins a batch already being prepared; changing topic cancels it',async()=>{
@@ -266,10 +263,21 @@ test('a redirected search counts as a limit, is explained beside the button, and
   const f=harness({mount:true,unique:true,extraSettings:{subsPct:0,similarPct:0,randomPct:100}});try{
     await wait(()=>f.logs.length===1);f.redirects(true);
     for(let i=0;i<6&&!/limiting/.test(note(f));i++){const n=f.logs.length;more(f).emit('click');await wait(()=>f.logs.length>n);}
-    assert.match(note(f),/^YouTube is limiting requests\. Try again in \d+ seconds\.$/);assert(usable(f));
-    const sent=f.requests.length;for(let i=0;i<2;i++){const n=f.logs.length;more(f).emit('click');await wait(()=>f.logs.length>n);}assert.equal(f.requests.length,sent,'no requests while limited');assert(usable(f));
-    f.redirects(false);f.advance(61000);const cards=f.cards().length,n=f.logs.length;more(f).emit('click');await wait(()=>f.logs.length>n);assert(f.cards().length>cards);
+    assert.match(note(f),/^YouTube is limiting requests\. Try again in about 5 minutes\.$/);assert(more(f).disabled);assert.match(textOf(more(f)),/^More in \d:\d\d$/);assert(f.cards().length>=24);
+    f.redirects(false);f.advance(N.COOLDOWNS[0]+1);await longWait(()=>usable(f));const sent=f.requests.length;await tick();assert.equal(f.requests.length,sent,'nothing is requested when the wait ends');
+    const cards=f.cards().length,n=f.logs.length;more(f).emit('click');await wait(()=>f.logs.length>n);assert(f.cards().length>cards);
   }finally{f.close();}
+});
+test('Load more asks for a page when the saved videos are only repeats of titles already shown',async()=>{
+  const f=harness({mount:true,unique:true,extraSettings:{subsPct:0,similarPct:0,randomPct:100}});let state;try{await wait(()=>f.logs.length===1);state=structuredClone(f.state());}finally{f.close();}
+  // Plenty of unseen videos are saved, but each repeats a title on screen.
+  const key=Object.keys(state.cache).find(k=>k.startsWith('random')),shown=state.view.items;
+  state.cache[key].items=shown.flatMap((v,i)=>[0,1].map(n=>({...v,id:String(900000+i*2+n).padStart(11,'0'),title:v.title+' upload of a longer shared title for comparison',channel:'Other '+i+n})));
+  state.view.items=shown.map(v=>({...v,title:v.title+' upload of a longer shared title for comparison'}));
+  const g=harness({mount:true,unique:true,initialState:state,extraSettings:{subsPct:0,similarPct:0,randomPct:100}});try{
+    await wait(()=>g.logs.length===1);assert.equal(g.requests.length,0);const n=g.cards().length;more(g).emit('click');await wait(()=>g.logs.length>1);
+    assert(g.requests.length>=1,'a page was requested');assert(g.cards().length>n,note(g));
+  }finally{g.close();}
 });
 test('without a connection Load more says so, does not repeat failed preparation, and recovers',async()=>{
   const f=harness({mount:true,unique:true,holdRelated:false,extraSettings:{total:48,subsPct:0,similarPct:100,randomPct:0}});try{
@@ -313,7 +321,7 @@ test('a like is saved, shown in the menu and undone without changing the feed',a
     openCard(f,2)('liked').emit('click');await wait(()=>f.profile.prefs.ratings.length===1);await tick();assert.equal(f.profile.prefs.ratings[0].id,before[2]);assert.equal(f.profile.prefs.ratings[0].value,1);
     assert.deepEqual(ids(f),before);assert.equal(f.requests.length,sent);assert.equal(f.logs.length,1);
     assert.equal(openCard(f,2)('liked').attrs['aria-pressed'],'true');f.cards()[2].querySelector('.mf-more').emit('click');
-    f.box().querySelector('.mf-undo').emit('click');await wait(()=>f.profile.prefs.ratings.length===0);assert.equal(feedbackSent(f).length,2);assert(feedbackSent(f).every(m=>m.account==='guest'));
+    f.box().querySelector('.mf-undo').emit('click');await wait(()=>f.profile.prefs.ratings.length===0);assert.equal(feedbackSent(f).length,2);assert(feedbackSent(f).every(m=>/^avatar:/.test(m.account)));
   }finally{f.close();}
 });
 test('less like this removes the card, Undo restores it in place, and a failed save changes nothing',async()=>{
@@ -349,7 +357,7 @@ test('recommendations and opens are remembered for the account; videos remembere
 test('without a recognized account feedback works in this page but is never sent',async()=>{
   const f=harness({mount:true,knownAccount:false});try{
     await wait(()=>f.logs.length===1);const before=ids(f);openCard(f,0)('less').emit('click');await tick();assert.deepEqual(ids(f),before.slice(1));
-    assert.match(textOf(f.box().querySelector('.mf-toast')),/not recognized/);assert(f.messages.every(m=>m.type==='claim'));
+    assert.match(textOf(f.box().querySelector('.mf-toast')),/not recognized/);assert(f.messages.every(m=>m.type==='claim'||m.type==='permit'));
     // Once the account is known, nothing from before is carried into it.
     f.recognize();await wait(()=>f.logs.length>1&&f.messages.some(m=>m.type==='save'));assert.equal(f.profile.prefs.ratings.length,0);
   }finally{f.close();}
@@ -359,5 +367,55 @@ test('edits from the popup apply at once without rebuilding the feed or reacting
     await wait(()=>f.logs.length===1);const before=ids(f),sent=f.requests.length,rated=P.change(P.cleanPrefs(),{kind:'rate',value:-1,item:{id:before[3],title:'x'}});
     await f.change({'mixfeed:prefs:guest':rated});await tick();assert.deepEqual(ids(f),before.filter((_,i)=>i!==3));
     await f.change({'mixfeed:memory:guest':{shown:[],opened:[]},'mixfeed:profiles':{}});await f.change({'mixfeed:prefs:other':rated});await tick();assert.equal(f.logs.length,1);assert.equal(f.requests.length,sent);
+  }finally{f.close();}
+});
+
+// --- Request efficiency and limits ------------------------------------------
+const note2=f=>textOf(f.box().querySelector('.mf-empty'));
+test('changing topics quickly requests only the last one',async()=>{
+  const f=harness({mount:true,unique:true});try{
+    await wait(()=>f.logs.length===1);const sent=f.requests.length;
+    for(const c of ['Music','Gaming','Science','Travel','Finance']){chip(f,c).emit('click');await new Promise(r=>setTimeout(r,60));}
+    await wait(()=>f.logs.some(m=>m.mode==='category'&&!m.cancelled));assert(f.requests.length-sent<=2,'requests '+(f.requests.length-sent));assert.equal(f.state().category,'Finance');
+    const again=f.requests.length;for(const c of ['All','Finance']){const n=f.logs.length;chip(f,c).emit('click');await wait(()=>f.logs.length>n);}assert.equal(f.requests.length,again,'topics seen before come from saved videos');
+  }finally{f.close();}
+});
+test('a tab opened in the background requests nothing until it is looked at',async()=>{
+  const f=harness();f.hide(true);try{f.attach();await new Promise(r=>setTimeout(r,60));assert.equal(f.requests.length,0);f.hide(false);await wait(()=>f.logs.length===1);assert(f.cards().length>0);}finally{f.close();}
+});
+test('a limit on the first visit explains itself, hides Load more, and retries only when asked',async()=>{
+  const f=harness({mount:true,extraSettings:{hideOriginal:true}});f.challenges(true);try{
+    await wait(()=>f.logs.length===1);assert.equal(f.cards().length,0);assert(f.requests.length<=2,'the other requests were not sent');
+    assert.equal(f.box().querySelector('.mf-footer').hidden,true);assert.equal(f.box().querySelector('.mf-empty').hidden,false);assert.match(note2(f),/YouTube is limiting requests/);assert.match(note2(f),/own homepage is available below/);
+    const retry=()=>button(f,'retry');assert(retry().disabled);assert.match(textOf(retry()),/^Try again in \d+:\d\d$/);retry().emit('click');await tick();assert(f.requests.length<=2);
+    f.challenges(false);f.advance(N.COOLDOWNS[0]+1);await longWait(()=>!retry().disabled);const sent=f.requests.length;await tick();assert.equal(f.requests.length,sent);
+    retry().emit('click');await wait(()=>f.cards().length===24);assert.equal(f.box().querySelector('.mf-empty').hidden,true);assert.equal(f.box().querySelector('.mf-footer').hidden,false);
+  }finally{f.close();}
+});
+test('a cooldown from another tab or an earlier session is respected, and ends prefetching',async()=>{
+  const now=Date.now(),cooldown={until:now+600000,strikes:2,at:now-1000,probing:true},f=harness({mount:true,cooldown});try{
+    await wait(()=>f.logs.length===1);assert.equal(f.requests.length,0);assert.match(note2(f),/limiting requests/);
+  }finally{f.close();}
+  const g=harness({mount:true,unique:true,extraSettings:{subsPct:0,similarPct:100,randomPct:0}});try{
+    await wait(()=>g.logs.length===1);g.advance(4000);g.holdRelated();g.scroll();await wait(()=>g.relatedStarted());await g.change({'mixfeed:network':cooldown});g.releaseRelated();await wait(()=>g.logs.some(m=>m.mode==='prefetch'));assert(g.logs.find(m=>m.mode==='prefetch').cancelled);
+    const sent=g.requests.length;g.advance(4000);g.scroll();await new Promise(r=>setTimeout(r,300));assert.equal(g.requests.length,sent);assert(button(g,'refresh').disabled);assert(g.cards().length>0);
+  }finally{g.releaseRelated();g.close();}
+});
+test('Retry-After is respected when it is longer, and a failed Refresh keeps the feed',async()=>{
+  const f=harness({mount:true});try{
+    await wait(()=>f.logs.length===1);const before=ids(f);f.advance(6000);f.retryAfter('1800');f.rateLimit(true);button(f,'refresh').emit('click');await wait(()=>f.logs.length===2);
+    assert.equal(f.net().until,f.now()+1800000);assert.equal(f.cards().length,24);assert(before.length===24);assert(button(f,'refresh').disabled);
+  }finally{f.close();}
+});
+test('a used-up budget pauses requests briefly and says so',async()=>{
+  const now=Date.now(),f=harness({mount:true,network:{requests:Array.from({length:10},(_,i)=>now-30000-i)}});try{
+    await wait(()=>f.logs.length===1);assert.equal(f.requests.length,0);assert.match(note2(f),/Mix Feed is pausing to keep its requests low/);assert.equal(f.net().strikes,0);assert(button(f,'retry').disabled);
+    f.advance(61000);await longWait(()=>!button(f,'retry').disabled);button(f,'retry').emit('click');await wait(()=>f.cards().length===24);
+  }finally{f.close();}
+});
+test('YouTube’s own homepage can be shown during a cooldown',async()=>{
+  const f=harness({mount:true,extraSettings:{hideOriginal:true}});try{
+    await wait(()=>f.logs.length===1);const grid=f.box().parentElement.children.find(x=>x.tag==='grid');assert(grid.classList.contains('mf-hidden-original'));
+    await f.change({'mixfeed:network':{until:f.now()+300000,strikes:1,at:f.now(),probing:true}});const b=f.box().querySelector('.mf-cooldown').querySelector('button');assert.equal(b.hidden,false);b.emit('click');assert(!grid.classList.contains('mf-hidden-original'));b.emit('click');assert(grid.classList.contains('mf-hidden-original'));
   }finally{f.close();}
 });

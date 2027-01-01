@@ -121,11 +121,11 @@ test('channels are blocked by ID when known, and by name otherwise',()=>{
   assert(blocked(v(1,{channel:'News',channelId:uc('a')})));assert(blocked(v(1,{channel:'News, renamed',channelId:uc('a')})));assert(blocked(v(1,{channel:'news'})),'no ID: the name decides');
   assert(!blocked(v(1,{channel:'News',channelId:uc('b')})),'another channel with the same name');assert(blocked(v(1,{channel:'Plain',channelId:uc('c')})),'blocked before IDs were kept');
 });
-test('one related page per feed starts from a liked video, never from a blocked one',async()=>{
-  const p=rate(rate(none,v(900,{title:'Liked one',channel:'ok'}),1),v(901,{title:'Liked two',channel:'bad'}),1),s={...E.settings({...full,subsPct:0,similarPct:100,randomPct:0,blockedChannels:['bad']}),taste:P.taste(p,NOW)};
-  const run=async(subs,likedSeeds=new Set())=>{const seeds=[],out=(await E.acquireSources(s,{cache:new Map(),recent:new Map(),seedHistory:new Set(),likedSeeds,signal:new AbortController().signal,metrics:{cacheHits:0},limited:()=>false,read:async()=>subs,readRelated:async x=>{seeds.push(x);return pool(Number(x)*1000,20);},nextSearch:()=>({})})).out;return {seeds,out};};
-  const a=await run(pool(1,40));assert.equal(a.seeds.length,3);assert.equal(a.seeds.filter(x=>x===id(900)).length,1);assert(!a.seeds.includes(id(901)));assert(a.out.similar.some(x=>x.why==='Because you liked “Liked one”'));
-  assert((await run([])).seeds.includes(id(900)),'works signed out, without subscriptions');assert(!(await run(pool(1,40),new Set([id(900)]))).seeds.includes(id(900)),'not reused in the same tab');
+test('related pages can start from a liked video, never from a blocked one',async()=>{
+  const p=rate(rate(none,v(900,{title:'Liked one',channel:'ok'}),1),v(901,{title:'Liked two',channel:'bad'}),1),s={...E.settings({...full,subsPct:0,similarPct:100,randomPct:0,blockedChannels:['bad']}),taste:P.taste(p,NOW)},real=Math.random;
+  const run=async(subs,luck,likedSeeds=new Set())=>{const seeds=[];Math.random=()=>luck;try{const {out}=await E.acquireSources(s,{cache:new Map(),recent:new Map(),seedHistory:new Set(),likedSeeds,signal:new AbortController().signal,metrics:{cacheHits:0},limited:()=>false,read:async()=>subs,readRelated:async x=>{seeds.push(x);return pool(Number(x)*1000,20);},nextSearch:()=>({})});return {seeds,out};}finally{Math.random=real;}};
+  const a=await run(pool(1,40),0.1);assert.deepEqual(a.seeds,[id(900)]);assert(a.out.similar.every(x=>x.why==='Because you liked “Liked one”'));assert(!(await run(pool(1,40),0.9)).seeds.includes(id(900)),'not every time');
+  assert.deepEqual((await run([],0.9)).seeds[0],id(900),'works without subscriptions');assert(!(await run(pool(1,40),0.1,new Set([id(900)]))).seeds.includes(id(900)),'not reused');
   assert.deepEqual(E.cleanState({likedSeeds:[id(900),'bad']}).likedSeeds,[id(900)]);
 });
 test('a shared placeholder picture does not identify an account',()=>{assert.equal(E.avatarHint('https://yt3.ggpht.com/a/default-user=s88-c'),'');assert(E.avatarHint('https://yt3.ggpht.com/a/real=s88-c'));});

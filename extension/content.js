@@ -1,31 +1,37 @@
 // Mix Feed for YouTube — independent, local-only recommendation controls.
 (() => {
   'use strict';
-  const E = globalThis.MixFeedEngine, T = globalThis.MixFeedTopics, P = globalThis.MixFeedPreferences;
+  const E = globalThis.MixFeedEngine, T = globalThis.MixFeedTopics, P = globalThis.MixFeedPreferences, N = globalThis.MixFeedNetwork;
   const {DEFAULTS, validId, initialData, mix, settings: normalize} = E;
   const text = t => t?.simpleText ?? t?.runs?.map(r=>r.text).join('') ?? '';
   const HOME = 'ytd-browse[page-subtype="home"]:not([hidden]) ytd-rich-grid-renderer';
   const REFRESH_MS = 5000;
+  // Wait for the user to settle before requesting anything for a topic or setting.
+  const SETTLE_MS = {category: 400, settings: 1000};
   // Spacing for background preparation only. A click on Load more is never refused.
   // A click waits at most MORE_WAIT_MS for YouTube, then uses whatever has arrived.
   const PREPARE_GAP_MS = 3000, MORE_WAIT_MS = 12000, MESSAGE_MS = 4000;
   const cache = new Map(), recent = new Map(), topicHistory = new Set(), seedHistory = new Set(), likedSeeds = new Set();
   let generation=0, controller=null, activeBox=null, original=null, refreshAt=0, displayed=new Set(), config=DEFAULTS;
   let busy=false, mountTimer=null, storageGeneration=0, blockedUntil=0, moreAt=0, navigating=false, frame=0, observing=false;
+  // pacedUntil: Mix Feed's own budget is used up. blockedUntil: YouTube asked to wait.
+  let pacedUntil=0, networkTimer=null, hasMore=false, showOriginal=false, previousFeed=null;
   const api=browser;
   const unknownAccount='unknown:'+crypto.randomUUID();
   // Changes whenever the feed is replaced, so an old Undo cannot add cards to a new one.
   let feedId=0;
   let view=null, visibleItems=[], lease=null, positionTimer=null, accountSignal=null, restoring=false, accountResetting=false;
   let revalidationJob=null,unknownTimer=null,unknownSince=null;
-  const ACCOUNT_WAIT_MS=600;
+  // Long enough that a slowly appearing account is not mistaken for an unknown one,
+  // which would load everything twice.
+  const ACCOUNT_WAIT_MS=3000;
   let activeCategory='All',savedCategory='All',like=null;
   // Lasting preferences and memory of the recognized account. For an account that
   // is not recognized they live only in this page and are never saved.
   let prefs=P.cleanPrefs(),memory=P.cleanMemory(),taste=P.taste(prefs),profileId=null,savedAccount=null;
   const setPrefs=next=>{prefs=P.cleanPrefs(next);taste=P.taste(prefs);};
   function loadProfile(profile){profileId=profile?.id||null;setPrefs(profile?.prefs);memory=P.cleanMemory(profile?.memory);}
-  const personal=s=>Object.assign(s,{taste,openedIds:memory.opened.map(x=>x[0])});
+  const personal=s=>Object.assign(s,{taste,signedOut:accountSignal==='guest',openedIds:memory.opened.map(x=>x[0])});
   const effective=()=>personal(E.categorySettings(config,activeCategory));
   const isBlocked=()=>E.blockFilter({...config,taste});
   // Videos to leave out while there are others: this hour's, and those recommended
@@ -72,9 +78,9 @@
     topicHistory.clear();for(const t of state.topics)topicHistory.add(t);
     seedHistory.clear();for(const id of state.seeds)seedHistory.add(id);
     likedSeeds.clear();for(const id of state.likedSeeds)likedSeeds.add(id);
-    ({refreshAt,moreAt,blockedUntil,view}=state);savedCategory=E.categoryName(config,state.category);like=state.like;
+    ({refreshAt,moreAt,view}=state);savedCategory=E.categoryName(config,state.category);like=state.like;
   }
-  function snapshot(){return E.cleanState({cache:Object.fromEntries(cache),recent:[...recent],topics:[...topicHistory],seeds:[...seedHistory],likedSeeds:[...likedSeeds],refreshAt,moreAt,blockedUntil,view,category:activeCategory,like},Date.now(),config.useHistory);}
+  function snapshot(){return E.cleanState({cache:Object.fromEntries(cache),recent:[...recent],topics:[...topicHistory],seeds:[...seedHistory],likedSeeds:[...likedSeeds],refreshAt,moreAt,view,category:activeCategory,like},Date.now(),config.useHistory);}
   const clearPrivate=()=>{restoreState({});displayed.clear();savedAccount=null;loadProfile(null);};
   // The background page normally answers in milliseconds. Never wait on it forever.
   function within(promise,ms){let timer;return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Timed out')),ms);})]).finally(()=>clearTimeout(timer));}
@@ -84,10 +90,8 @@
       const res=await ask({type:'claim',owner,account,useHistory:config.useHistory});
       if(signal.aborted)return false;
       if(res?.ok){if(res.transient){restoreState(snapshot());return false;}
-        // A cancelled request can have observed a server backoff before it was
-        // able to save. Keep the local cooldown when reclaiming this session.
-        const localBlocked=blockedUntil,localRefresh=refreshAt,localMore=moreAt;
-        restoreState(res.state);savedAccount=account;loadProfile(res.profile);blockedUntil=Math.max(blockedUntil,localBlocked);refreshAt=Math.max(refreshAt,localRefresh);moreAt=Math.max(moreAt,localMore);return true;}
+        const localRefresh=refreshAt,localMore=moreAt;
+        restoreState(res.state);savedAccount=account;loadProfile(res.profile);refreshAt=Math.max(refreshAt,localRefresh);moreAt=Math.max(moreAt,localMore);return true;}
       if(res?.ok===false)return null;
     }catch{/* session storage unavailable; keep only this document's state */}
     if(!signal.aborted)restoreState(snapshot());return false;
@@ -106,13 +110,14 @@
     for(const c of children.flat()) if(c!=null&&c!==false) el.append(c instanceof Node?c:document.createTextNode(String(c)));
     return el;
   }
-  // At most four requests per document, including cancelled/overlapping fills.
-  const pageFetch=fetch.bind(window), limitRequest=E.createLimiter(4), dedupRequest=E.createDeduper();
+  // At most two requests at a time in this page. The background script also counts
+  // the requests of every other tab.
+  const pageFetch=fetch.bind(window), limitRequest=E.createLimiter(2), dedupRequest=E.createDeduper();
   const clock=()=>performance.now();
   const round=n=>Math.round(n);
   function newMetrics(mode){
     const started=clock();
-    return {mode,started,requests:0,cacheHits:0,htmlChars:0,reportedResponseBytes:0,sizedResponses:0,parseMs:0,renderMs:0,firstCardsMs:null,completeFeedMs:null,mountMs:null,accountKeyMs:null,claimMs:null,sourceTimings:{},requestTimings:[],restoredView:false,revalidation:null};
+    return {mode,background:mode==='prefetch'||mode==='revalidation',started,requests:0,cacheHits:0,htmlChars:0,reportedResponseBytes:0,sizedResponses:0,parseMs:0,renderMs:0,firstCardsMs:null,completeFeedMs:null,mountMs:null,accountKeyMs:null,claimMs:null,sourceTimings:{},requestTimings:[],restoredView:false,revalidation:null};
   }
   function markSource(m,k,out,kind){
     const t=clock()-m.started,entry=m.sourceTimings[k]||{firstReadyMs:null,lastSettledMs:null,updates:0};
@@ -125,13 +130,49 @@
     const {started,requestTimings,revalidation,...values}=m;
     return {...values,parseMs:round(m.parseMs),renderMs:round(m.renderMs),firstCardsMs:m.firstCardsMs===null?null:round(m.firstCardsMs),completeFeedMs:m.completeFeedMs===null?null:round(m.completeFeedMs),networkActiveMs:round(E.intervalUnion(active)),queueWaitTotalMs:rows.reduce((n,r)=>n+(r.queueWaitMs||0),0),requestTimings:rows,elapsedMs:round(elapsed),cancelled:aborted,...(revalidation?{revalidation}: {})};
   }
+  const networkWait=()=>Math.max(blockedUntil,pacedUntil)-Date.now();
+  // Used only if the background script does not answer.
+  let ownNetwork={};
+  function refusal(reason,wait,background=false){
+    // Background work has a smaller share. Running out of it does not hold up the user.
+    if(reason==='budget'&&background);
+    else if(reason==='budget')pacedUntil=Math.max(pacedUntil,Date.now()+wait);else blockedUntil=Math.max(blockedUntil,Date.now()+wait);
+    return Object.assign(new Error(reason==='budget'?'Mix Feed is pacing its requests':'YouTube limited requests'),{limited:true});
+  }
+  async function askPermission(background,signal){
+    for(let tries=0;tries<50;tries++){
+      if(signal.aborted)throw new Error('Cancelled');
+      let answer;
+      try{answer=await ask({type:'permit',background});}catch{/* decide here instead */}
+      if(!answer){const {state,...own}=N.permit(ownNetwork,Date.now(),{background});ownNetwork=state;answer=own;}
+      if(answer.ok)return answer;
+      if(answer.reason==='off')throw new Error('Cancelled');
+      // Another request is testing whether the limit is over. Wait for its result.
+      if(answer.reason!=='probe')throw refusal(answer.reason,answer.wait,background);
+      await pause(300,signal);
+    }
+    throw refusal('budget',5000);
+  }
+  const pause=(ms,signal)=>new Promise((resolve,reject)=>{
+    const stop=()=>{clearTimeout(timer);reject(new Error('Cancelled'));},timer=setTimeout(()=>{signal.removeEventListener('abort',stop);resolve();},ms);
+    if(signal.aborted)stop();else signal.addEventListener('abort',stop,{once:true});
+  });
+  // YouTube asked to slow down. Every tab stops, and the wait grows each time.
+  async function reportLimit(retryAfter=0){
+    let until;
+    try{until=(await ask({type:'network',outcome:'limited',retryAfter}))?.until;}catch{/* decide here instead */}
+    if(!until){ownNetwork=N.onLimit(ownNetwork,Date.now(),retryAfter);until=ownNetwork.until;}
+    return refusal('cooldown',until-Date.now());
+  }
   function fetchInitialData(path, source, signal, metrics) {
     return dedupRequest(signal,path,()=>{
       const record={source,queuedAt:clock()-metrics.started,startedAt:null,bodyEnd:null,parseEnd:null,htmlChars:0,reportedResponseBytes:null,outcome:'queued'};
       metrics.requestTimings.push(record);
       return limitRequest(async()=>{
         if(signal.aborted)throw new Error('Cancelled');
-        if(Date.now()<blockedUntil)throw new Error('YouTube limited requests; try again later');
+        if(Date.now()<blockedUntil)throw refusal('cooldown',blockedUntil-Date.now());
+        const permission=await askPermission(metrics.background===true,signal);
+        if(signal.aborted)throw new Error('Cancelled');
         const aborter=new AbortController();
         const abort=()=>aborter.abort(); signal.addEventListener('abort',abort,{once:true});
         const timer=setTimeout(abort,12000);
@@ -140,28 +181,29 @@
           if(url.origin!=='https://www.youtube.com')throw new Error('Invalid origin');
           metrics.requests++;record.startedAt=clock()-metrics.started;record.outcome='network';
           const res=await pageFetch(url.href,{credentials:'include',signal:aborter.signal,redirect:'manual'});
-          // After many requests YouTube redirects searches and video pages instead of
-          // answering them. Treat that as a limit. Signed-out feeds also redirect.
+          // After many requests YouTube redirects searches and video pages to a page
+          // that checks for unusual traffic. Signed-out feeds redirect too.
           if(res.type==='opaqueredirect'){
             record.outcome='redirect';
             if(source!=='similar'&&source!=='random')throw new Error('Page not available');
-            if(!signal.aborted)blockedUntil=Math.max(blockedUntil,Date.now()+60000);
-            throw new Error('YouTube limited requests');
+            throw await reportLimit();
           }
           if(!res.ok){
-            if((res.status===429||res.status===403)&&!signal.aborted)blockedUntil=Math.max(blockedUntil,Date.now()+60000);
-            record.outcome='HTTP '+res.status;throw new Error(`HTTP ${res.status}`);
+            record.outcome='HTTP '+res.status;
+            if(N.isLimitStatus(res.status))throw await reportLimit(N.retryAfterMs(res.headers?.get('retry-after')));
+            throw new Error(`HTTP ${res.status}`);
           }
           const length=res.headers.get('content-length');if(length!==null&&/^\d+$/.test(length)){record.reportedResponseBytes=Number(length);metrics.reportedResponseBytes+=Number(length);metrics.sizedResponses++;}
           const html=await res.text();record.bodyEnd=clock()-metrics.started;record.htmlChars=html.length;metrics.htmlChars+=html.length;
           if(html.length>15000000)throw new Error('Page too large');
+          if(N.isChallenge(html)){record.outcome='challenge';throw await reportLimit(N.retryAfterMs(res.headers.get('retry-after')));}
           const parsing=clock();
-          try{const data=initialData(html);record.outcome='ok';return data;}finally{record.parseEnd=clock()-metrics.started;metrics.parseMs+=clock()-parsing;}
+          try{const data=initialData(html);record.outcome='ok';if(permission.probe){ownNetwork=N.onSuccess(ownNetwork);api.runtime.sendMessage({type:'network',outcome:'ok'}).catch(()=>{});}return data;}finally{record.parseEnd=clock()-metrics.started;metrics.parseMs+=clock()-parsing;}
         } finally {
           if(record.startedAt!==null&&record.bodyEnd===null)record.bodyEnd=clock()-metrics.started;
           clearTimeout(timer);signal.removeEventListener('abort',abort);
         }
-      },signal).catch(err=>{if(!record.outcome.startsWith('HTTP ')&&record.outcome!=='redirect')record.outcome=signal.aborted?'cancelled':'error';throw err;});
+      },signal).catch(err=>{if(!record.outcome.startsWith('HTTP ')&&!['redirect','challenge'].includes(record.outcome))record.outcome=signal.aborted?'cancelled':'error';throw err;});
     });
   }
   const pageLanguage=()=>document.documentElement?.getAttribute('lang')||'en';
@@ -227,7 +269,7 @@
 
   const neededSources=E.neededSources;
   const cachedSources=(s,allowStale=false)=>E.cachedSources(E.scopedCache(cache,s),s,allowStale);
-  function limited(err){return /HTTP (429|403)|limited requests/.test(err?.message);}
+  const limited=err=>err?.limited===true;
   function sources(s,signal,metrics,options,onProgress){
     const read=async(path,limit,source)=>{const data=await fetchInitialData(path,source,signal,metrics),t=clock();try{return collectVideos(data,limit);}finally{metrics.parseMs+=clock()-t;}};
     const readRelated=async id=>{const data=await fetchInitialData('/watch?v='+encodeURIComponent(id),'similar',signal,metrics),t=clock();try{return collectVideos(data.contents?.twoColumnWatchNextResults?.secondaryResults,80).filter(v=>v.id!==id);}finally{metrics.parseMs+=clock()-t;}};
@@ -362,8 +404,8 @@
   }
   function moreLike(v){
     const box=activeBox;closeMenu();if(!box)return;
-    hideToast();like={id:v.id,title:v.title};
-    selectCategory(box,'like:'+v.id);window.scrollTo({top:0,behavior:'instant'});
+    hideToast();const likeBefore=like;like={id:v.id,title:v.title};
+    selectCategory(box,'like:'+v.id,likeBefore);window.scrollTo({top:0,behavior:'instant'});
   }
   const categoryLabel=name=>E.likeSeed(name)?'More like '+(like?.title?'“'+shorten(like.title)+'”':'this'):name;
   function toggleMenu(v,button,holder){
@@ -427,27 +469,28 @@
   }
   function applyOriginal(box){
     const grid=document.querySelector(HOME);
-    const target=config.enabled&&config.hideOriginal&&grid&&box.isConnected&&box.querySelector('.mf-card')?grid:null;
+    const target=config.enabled&&config.hideOriginal&&!showOriginal&&grid&&box.isConnected&&box.querySelector('.mf-card')?grid:null;
     if(original!==target){restoreOriginal();original=target;}
     if(original&&!original.classList.contains('mf-hidden-original'))original.classList.add('mf-hidden-original');
     syncOffer(box);
   }
-  // Fetch the next batch while the user is still reading this one. Load more
-  // then waits for this job instead of starting over. At most once per batch.
+  // Near the end of the feed, if the saved videos cannot supply another batch,
+  // request one page. Load more then waits for it instead of starting over.
+  const plenty=s=>Math.ceil(s.total*2/3);
   let prefetchJob=null,prefetchedView=null;
   function stopPrefetch(){prefetchJob?.controller.abort();prefetchJob=null;}
   function prefetchMore(){
     const box=activeBox,s=effective(),now=Date.now();
-    if(!box||busy||prefetchJob||revalidationJob||!view||view.id===prefetchedView||displayed.size>=E.MAX_VIEW||document.hidden||now<blockedUntil||now-moreAt<PREPARE_GAP_MS)return;
-    if(s.useHistory&&!E.cacheFresh(cache.get('history')))return;
+    if(!box||busy||prefetchJob||revalidationJob||!view||view.id===prefetchedView||displayed.size>=E.MAX_VIEW||document.hidden||networkWait()>0||now-moreAt<PREPARE_GAP_MS)return;
+    if(s.useHistory&&!E.cacheFresh(cache.get('history'),'history'))return;
     const targets=['similar','random'].filter(k=>E.weights(s)[k]>0);if(!targets.length)return;
     prefetchedView=view.id;
-    if(mix(cachedSources(s,!s.useHistory),s,displayed,seen(),Math.random,{allowRecent:false,previous:visibleItems}).items.length>=s.total)return;
+    if(mix(cachedSources(s,!s.useHistory),s,displayed,seen(),Math.random,{allowRecent:false,previous:visibleItems}).items.length>=plenty(s))return;
     const job={controller:new AbortController()},signal=job.controller.signal,held=lease,hint=accountSignal,metrics=newMetrics('prefetch');
     const valid=()=>!signal.aborted&&box===activeBox&&hint===accountHint();
     prefetchJob=job;moreAt=now;
     job.done=(async()=>{
-      try{job.failed=(await sources(s,signal,metrics,{extend:true,targets,excluded:displayed})).warnings;}catch{/* Load more reports any lasting problem */}
+      try{job.failed=(await sources(s,signal,metrics,{extend:true,targets,excluded:displayed,most:1,satisfied:()=>false})).warnings;}catch{/* Load more reports any lasting problem */}
       finally{
         if(held&&valid())await persist(held.owner,held.account,signal);
         console.debug('[Mix Feed performance]',report(metrics,clock()-metrics.started,signal.aborted));
@@ -514,7 +557,7 @@
   function renderView(grid,items){grid.replaceChildren(...items.map(card));visibleItems=[...items];displayed=new Set(items.map(v=>v.id));}
 
   function teardown(keepShell=false){
-    invalidate();hideToast();feedId++;restoreOriginal();displayed.clear();visibleItems=[];
+    invalidate();hideToast();feedId++;previousFeed=null;restoreOriginal();displayed.clear();visibleItems=[];
     if(keepShell&&activeBox?.isConnected&&config.enabled&&!navigating&&location.pathname==='/'){
       needsInitialFill=true;activeBox.querySelector('.mf-grid').replaceChildren();
       activeBox.querySelector('.mf-status').textContent='Checking YouTube session…';
@@ -540,24 +583,77 @@
     }
     for(const chip of bar.querySelectorAll('button'))chip.setAttribute('aria-pressed',String(chip.getAttribute('data-category')===activeCategory));
   }
-  function selectCategory(box,label){
+  function selectCategory(box,label,likeBefore=like){
     if(box!==activeBox||!config.enabled||accountResetting||needsInitialFill||label===activeCategory)return;
     if(accountChanged())return;
-    savePosition();invalidate();activeCategory=E.categoryName(config,label);syncCategories(box);
+    savePosition();
+    // Kept until the new topic has something to show.
+    if(visibleItems.length&&view)previousFeed={category:activeCategory,like:likeBefore,view,items:[...visibleItems]};
+    invalidate();activeCategory=E.categoryName(config,label);syncCategories(box);
     // Never leave cards from a different category visible during acquisition.
     view=null;visibleItems=[];displayed.clear();box.querySelector('.mf-grid').replaceChildren();restoreOriginal();
     fill(box,'category');
   }
-  function controls(box,disabled){
+  let locked=false;
+  function controls(box,disabled){locked=disabled;syncState(box);}
+  const setLabel=(b,label)=>{if(b.dataset.label!==label){b.setAttribute('data-label',label);b.replaceChildren(document.createTextNode(label));}};
+  /* Show only what can be used now. Actions that need YouTube are off while
+   * requests are paused; Load more stays on while saved videos are left. */
+  function syncState(box){
+    const has=!!box.querySelector('.mf-card'),wait=networkWait(),off=wait>0,left=N.countdown(wait);
     for(const b of box.querySelectorAll('button[data-mixfeed-action]')){
-      b.disabled=disabled;
-      if(b.getAttribute('data-mixfeed-action')==='more')b.replaceChildren(document.createTextNode(disabled&&fillMode==='more'?'Loading…':'Load more'));
+      const action=b.getAttribute('data-mixfeed-action');
+      b.disabled=locked||off&&(action==='refresh'||action==='retry'||action==='more'&&!hasMore)||action==='shuffle'&&!has;
+      if(action==='more')setLabel(b,locked&&fillMode==='more'?'Loading…':off&&!hasMore?'More in '+left:'Load more');
+      if(action==='retry')setLabel(b,off?'Try again in '+left:'Try again');
     }
+    const footer=box.querySelector('.mf-footer'),empty=box.querySelector('.mf-empty'),line=box.querySelector('.mf-cooldown');
+    if(footer)footer.hidden=!has;
+    // The button counts down, so the reason beside it does not repeat the time.
+    const reason=box.querySelector('.mf-more-status');if(reason&&has&&off&&!hasMore&&!locked&&!reason.textContent)reason.textContent=limitReason();
+    if(empty)empty.hidden=has||locked;
+    if(line){
+      // An empty feed explains itself in its own box.
+      line.hidden=!off||!has;
+      line.querySelector('.mf-cooldown-text').textContent=off?(Date.now()<blockedUntil?'YouTube is limiting requests from your connection. New videos in '+left+'.':'Mix Feed is pausing to keep its requests low. New videos in '+left+'.')+(has?' Your saved videos still work.':''):'';
+      const reveal=line.querySelector('button');reveal.hidden=!config.hideOriginal||!has;setLabel(reveal,showOriginal?'Hide YouTube’s homepage':'Show YouTube’s homepage');
+    }
+    watchNetwork();
+  }
+  function watchNetwork(){
+    if(networkTimer!==null||!activeBox||networkWait()<=0)return;
+    networkTimer=setTimeout(()=>{
+      networkTimer=null;if(!activeBox)return;
+      // Nothing is requested when the wait ends. That is left to the user.
+      if(networkWait()<=0){footNote(activeBox,'');if(activeBox.querySelector('.mf-card')&&!busy)footNote(activeBox,'You can load new videos again.');}
+      syncState(activeBox);
+    },1000);
+  }
+  // What saved videos can still offer. Only matters while requests are paused.
+  function checkSaved(){
+    if(networkWait()<=0||!view){hasMore=false;return;}
+    const s=effective();hasMore=displayed.size<E.MAX_VIEW&&mix(cachedSources(s,!s.useHistory),s,displayed,seen(),Math.random,{previous:visibleItems}).items.length>0;
+  }
+  // The cooldown is shared: a limit met in one tab pauses them all.
+  function setNetwork(raw){
+    blockedUntil=N.clean(raw||{}).until;
+    if(networkWait()>0)stopPrefetch();
+    if(activeBox){if(!busy)checkSaved();syncState(activeBox);}
+  }
+  function showEmpty(box,message){
+    const el=box.querySelector('.mf-empty');if(!el)return;
+    const limitedNow=Date.now()<blockedUntil;
+    el.replaceChildren(h('strong',{},limitedNow?'YouTube is limiting requests':'No videos to show yet'),h('p',{},limitedNow?'It does this when many pages are requested from one connection. Nothing is requested until the wait is over.':message),
+      h('div',{class:'mf-empty-actions'},
+        h('button',{class:'mf-btn',type:'button','data-mixfeed-action':'retry',onclick:()=>press(box,'retry')}),
+        activeCategory!=='All'?h('button',{class:'mf-btn',type:'button','data-empty':'all',onclick:()=>selectCategory(box,'All')},'Back to All'):null),
+      h('p',{},'YouTube’s own homepage is available below.',limitedNow?[' If this keeps happening, ',h('a',{href:'/results?search_query=music'},'open a YouTube search'),' and see whether YouTube asks you to confirm something.']:null));
   }
   // Every way an operation can end passes through here.
-  function release(box){box.setAttribute('aria-busy','false');controls(box,false);}
+  function release(box){box.setAttribute('aria-busy','false');checkSaved();controls(box,false);}
   const footNote=(box,message)=>{const el=box.querySelector('.mf-more-status');if(el)el.textContent=message;};
-  const limitNote=()=>{const seconds=Math.max(1,Math.ceil((blockedUntil-Date.now())/1000));return `YouTube is limiting requests. Try again in ${seconds} second${seconds===1?'':'s'}.`;};
+  const limitReason=()=>Date.now()<blockedUntil?'YouTube is limiting requests.':'Mix Feed is pausing to keep its requests low.';
+  const limitNote=()=>{const seconds=Math.max(1,Math.ceil(networkWait()/1000)),wait=seconds>=90?Math.ceil(seconds/60)+' minutes':seconds+(seconds===1?' second':' seconds');return limitReason()+` Try again in about ${wait}.`;};
   function press(box,mode){
     if(busy)return;
     fill(box,mode).catch(()=>{
@@ -569,7 +665,7 @@
   async function fill(box, mode='initial') {
     if(busy||!config.enabled||box!==activeBox||location.pathname!=='/'||accountChanged())return;
     const grid=box.querySelector('.mf-grid'), status=box.querySelector('.mf-status');
-    const append=mode==='more', force=mode==='refresh';
+    const append=mode==='more', force=mode==='refresh', fresh=['initial','category','retry'].includes(mode);
     // The button is at the end of the feed, far from the status line at the top.
     const tell=message=>{status.textContent=message;if(append)footNote(box,message);};
     const metrics=newMetrics(mode),started=metrics.started;let foregroundEnd=null,slots=null,painted=false,requestRevalidation=false,subsSettled=false,pendingRandom=null;
@@ -599,6 +695,8 @@
       status.textContent=feedStatus(slotItems(slots))+' · Loading more sources…';
     };
     const progress=(k,out,kind)=>{
+      // Save each page at once. If the user leaves now, it is not requested again.
+      if(kind==='network')void persistState();
       if(!slots||!current())return;
       // Do not label a subscribed video as discovery just because search won the race.
       if(k==='random'&&s.subsPct>0&&!subsSettled){if(kind!=='error')pendingRandom=out;return;}
@@ -607,25 +705,38 @@
       if(k==='subs'&&pendingRandom){paintSource('random',pendingRandom);pendingRandom=null;}
     };
     let claimed=false,account;
-    const stale=()=>neededSources(s).some(k=>E.cacheUsable(pool.get(k),k,s.useHistory)&&!E.cacheFresh(pool.get(k)));
+    const stale=()=>neededSources(s).some(k=>E.cacheUsable(pool.get(k),k,s.useHistory)&&!E.cacheFresh(pool.get(k),k));
     // Schedule after the foreground finally releases controls. The new job has
     // its own cancellation scope; a newer fill, navigation or consent change
     // aborts it before it can commit stale session data or touch the UI.
     const revalidate=()=>{requestRevalidation=true;};
     const startRevalidation=()=>{
-      if(!current()||!stale()||Date.now()<blockedUntil)return;
+      if(!current()||!stale()||networkWait()>0)return;
       const job={controller:new AbortController()};revalidationJob=job;
       const signal=job.controller.signal,background=newMetrics('revalidation');
       const valid=()=>revalidationJob===job&&!signal.aborted&&current();
       const save=()=>valid()&&claimed?persist(owner,account,signal):Promise.resolve();
       void (async()=>{
-        try{await sources(s,signal,background);await save();}
-        catch(err){if(valid()&&limited(err))await save();}
+        try{await sources(s,signal,background,{most:1});await save();}catch{/* the saved videos stay as they are */}
         finally{
           console.debug('[Mix Feed performance]',{...report(background,clock()-background.started,signal.aborted),parentMode:mode,offsetMs:round(background.started-started)});
           if(revalidationJob===job)revalidationJob=null;
         }
       })();
+    };
+    // Nothing could be added. Keep or bring back a feed if there is one.
+    const nothing=async message=>{
+      if(!grid.querySelector('.mf-card')){
+        grid.replaceChildren();displayed.clear();visibleItems=[];view=null;restoreOriginal();
+        const back=previousFeed,blocked=isBlocked(),items=(back?.items||[]).filter(v=>!blocked(v));previousFeed=null;
+        if(items.length){
+          const wanted=categoryLabel(activeCategory);activeCategory=back.category;like=back.like;syncCategories(box);
+          view={...back.view,key:E.viewKey(effective()),items};renderView(grid,items);applyOriginal(box);restorePosition(box,back.view.position,token);
+          status.textContent=feedStatus(items);toast(wanted+': '+message);await persistState();return;
+        }
+        showEmpty(box,message);status.textContent='';await persistState();return;
+      }
+      tell(message);await persistState();
     };
     const persistState=()=>claimed&&current()?persist(owner,account,c.signal):Promise.resolve();
     try{
@@ -641,49 +752,55 @@
       activeCategory=E.categoryName(config,activeCategory);s=effective();pool=E.scopedCache(cache,s);syncCategories(box);
       // Blocks may have changed since this view was saved.
       if(view){const blocked=isBlocked(),items=view.items.filter(v=>!blocked(v));view=items.length?{...view,items}:null;}
-      if(mode==='category'){
+      if(mode==='category'||mode==='retry'){
         view=null;await persistState();if(!current())return;
       }
       if(mode==='initial'&&E.viewMatches(view,s)){
         if(!await mounted())return;metrics.restoredView=true;paint(()=>renderView(grid,view.items));complete();status.textContent=feedStatus(view.items)+' · Restored';applyOriginal(box);
-        restorePosition(box,view.position,token);
-        revalidate();return;
+        restorePosition(box,view.position,token);return;
       }
       if(append&&displayed.size>=E.MAX_VIEW){tell(`That is ${E.MAX_VIEW} videos. Shuffle or Refresh to start a new mix.`);return;}
-      if(mode==='settings'&&!E.viewMatches(view,s)){view=null;grid.replaceChildren();displayed.clear();visibleItems=[];restoreOriginal();skeleton(grid,s.total);await persistState();}
+      if(mode==='settings'&&!E.viewMatches(view,s)){
+        if(visibleItems.length&&view)previousFeed={category:activeCategory,like,view,items:[...visibleItems]};
+        view=null;grid.replaceChildren();displayed.clear();visibleItems=[];restoreOriginal();skeleton(grid,s.total);await persistState();}
 
-      if(force&&Date.now()<blockedUntil){tell(limitNote());return;}
+      if(force&&networkWait()>0){tell(limitNote());return;}
       if(force&&Date.now()-refreshAt<REFRESH_MS){const seconds=Math.ceil((REFRESH_MS-(Date.now()-refreshAt))/1000);status.textContent=`Refresh available in ${seconds} second${seconds===1?'':'s'}. Shuffle is available now.`;return;}
-      if(force){for(const k of neededSources(s))pool.delete(k);if(activeCategory==='All')seedHistory.clear();refreshAt=Date.now();await persistState();}
+      if(force){refreshAt=Date.now();await persistState();}
       if(!s.subsPct&&!s.similarPct&&!s.randomPct){view=null;grid.replaceChildren();displayed.clear();visibleItems=[];status.textContent='Enable at least one source in Mix Feed settings.';restoreOriginal();await persistState();return;}
-      if((mode==='initial'||mode==='category')&&stale()&&!s.useHistory){
+      if(fresh&&stale()&&!s.useHistory){
         const saved=mix(cachedSources(s,true),s,new Set(),seen());
-        if(saved.items.length===s.total){
-          const pools=cachedSources(s,true);for(const k of neededSources(s))if(E.cacheUsable(pool.get(k),k,s.useHistory)){metrics.cacheHits++;markSource(metrics,k,pools,E.cacheFresh(pool.get(k))?'cache':'stale');}
+        if(saved.items.length>=plenty(s)){previousFeed=null;
+          const pools=cachedSources(s,true);for(const k of neededSources(s))if(E.cacheUsable(pool.get(k),k,s.useHistory)){metrics.cacheHits++;markSource(metrics,k,pools,E.cacheFresh(pool.get(k),k)?'cache':'stale');}
           remember(saved.items);view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items:saved.items,position:{y:0}});
           await persistState();if(!current())return;
           if(!await mounted())return;paint(()=>renderView(grid,view.items));complete();status.textContent=feedStatus(view.items)+' · Cached';applyOriginal(box);
           revalidate();return;
         }
       }
-      if(mode==='shuffle'&&s.useHistory&&!E.cacheFresh(cache.get('history'))){status.textContent='Watch-history cache expired. Use Refresh to update it.';return;}
-      const historyExpired=s.useHistory&&!E.cacheFresh(cache.get('history'));
-      if((mode==='initial'||mode==='category')&&(!s.useHistory||E.cacheFresh(cache.get('history')))&&!grid.querySelector('.mf-card')){
+      if(mode==='shuffle'&&s.useHistory&&!E.cacheFresh(cache.get('history'),'history')){status.textContent='Watch-history cache expired. Use Refresh to update it.';return;}
+      const historyExpired=s.useHistory&&!E.cacheFresh(cache.get('history'),'history');
+      // Quick changes of topic or settings end here, before anything is requested.
+      if(SETTLE_MS[mode]&&networkWait()<=0){
+        const saved=cachedSources(s),used=new Set(seen().keys());
+        if(neededSources(s).some(k=>!E.cacheFresh(pool.get(k),k)||E.needsMore(saved,s,k,new Set(),used)))await pause(SETTLE_MS[mode],c.signal);
+        if(!current())return;
+      }
+      if(fresh&&(!s.useHistory||E.cacheFresh(cache.get('history'),'history'))&&!grid.querySelector('.mf-card')){
         slots=E.progressiveSlots(s);grid.replaceChildren(...slots.map(placeholder));
       }
-      const {out,warnings}=await sources(s,c.signal,metrics,{cachedOnly:mode==='shuffle'||(append&&!historyExpired),allowStale:(mode==='shuffle'||append)&&!s.useHistory,historyOnly:append&&historyExpired,excluded:append?displayed:new Set()},progress);
+      const {out,warnings,limited:hit}=await sources(s,c.signal,metrics,{refresh:force,cachedOnly:mode==='shuffle'||(append&&!historyExpired),allowStale:(mode==='shuffle'||append)&&!s.useHistory,historyOnly:append&&historyExpired,excluded:append?displayed:new Set()},progress);
       if(!current())return;
-      if(s.useHistory&&!E.cacheFresh(cache.get('history'))){tell('Could not refresh watch history. Try Refresh or disable history in settings.');await persistState();return;}
+      if(s.useHistory&&!E.cacheFresh(cache.get('history'),'history')){await nothing(hit?limitNote():'Could not refresh watch history. Try again, or turn off watch history in settings.');return;}
       const excluded=append?displayed:new Set(), recentIds=seen(), previous=append?[...visibleItems]:[];
       let result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false,previous,locked:slots?slotItems(slots):[]});
-      // Load more uses unused cached candidates first. Fetch at most two new
-      // related pages and two discovery searches if the pool is too small. Clicks
-      // cannot overlap, and a limit from YouTube still applies.
+      // Load more uses saved videos first. If they cannot supply most of a batch,
+      // request one page at a time until they can, starting where most is missing.
       // If the requests this click waited for just failed, report that instead of
       // repeating them. Another click tries again.
       if(append&&ready?.failed?.length)warnings.push(...ready.failed);
-      else if(append&&result.items.length<s.total&&Date.now()>=blockedUntil){
-        const targets=['similar','random'].filter(k=>E.weights(s)[k]>0&&result.counts[k]<result.target[k]);
+      else if(append&&result.items.length<plenty(s)&&networkWait()<=0){
+        const lack=k=>result.target[k]-result.counts[k],targets=['similar','random'].filter(k=>E.weights(s)[k]>0&&lack(k)>0).sort((a,b)=>lack(b)-lack(a));
         // If a pool was already exhausted by earlier batches, any enabled
         // expandable source can help fill a shortage in another source.
         if(!targets.length)targets.push(...['similar','random'].filter(k=>E.weights(s)[k]>0));
@@ -691,12 +808,11 @@
           moreAt=Date.now();await persistState();
           let extra;
           const stop=new AbortController(),abort=()=>stop.abort();c.signal.addEventListener('abort',abort,{once:true});
-          try{extra=await within(sources(s,stop.signal,metrics,{extend:true,targets,excluded}),Math.max(4000,MORE_WAIT_MS-(clock()-started)));}
+          try{extra=await within(sources(s,stop.signal,metrics,{extend:true,targets,excluded,satisfied:saved=>mix({...out,...saved},s,excluded,recentIds,Math.random,{allowRecent:false,previous}).items.length>=plenty(s)}),Math.max(4000,MORE_WAIT_MS-(clock()-started)));}
           catch(err){
-            // Some pages may have arrived before the limit or the deadline. Use them.
-            const late=err?.message==='Timed out';
-            if(!current()||!late&&!limited(err))throw err;
-            abort();extra={out:cachedSources(s,!s.useHistory),warnings:late?targets.map(k=>k+' unavailable'):[]};
+            // Some pages may have arrived before the deadline. Use them.
+            if(!current()||err?.message!=='Timed out')throw err;
+            abort();extra={out:cachedSources(s,!s.useHistory),warnings:targets.map(k=>k+' unavailable')};
           }finally{c.signal.removeEventListener('abort',abort);}
           if(!current())return;
           Object.assign(out,extra.out);warnings.push(...extra.warnings);
@@ -705,17 +821,13 @@
       }
       // Prefer a complete mix when fresh candidates are insufficient, but
       // never repeat an already displayed card in the same feed.
-      if(result.items.length<s.total)result=mix(out,s,excluded,recentIds,Math.random,{previous,locked:slots?slotItems(slots):[]});
+      if(result.items.length<(append?plenty(s):s.total))result=mix(out,s,excluded,recentIds,Math.random,{previous,locked:slots?slotItems(slots):[]});
       if(!current())return;
       // A block added while this batch was loading must also apply to it.
       if(append){const blocked=isBlocked();result.items=result.items.filter(v=>!blocked(v));}
       if(!result.items.length){
-        if(!append&&!grid.querySelector('.mf-card')){grid.replaceChildren();displayed.clear();restoreOriginal();}
-        const unreachable=append&&warnings.some(w=>/^(similar|random) unavailable$/.test(w));
-        if(Date.now()<blockedUntil)tell(limitNote());
-        else if(append)tell(unreachable?'YouTube did not respond. Please try again.':'No new videos found. Try Refresh or another topic.');
-        else tell('No videos available. Try Refresh or change your sources.'+(warnings.length?' ('+warnings.join('; ')+')':''));
-        await persistState();if(mode==='shuffle'&&!s.useHistory)revalidate();return;
+        const unreachable=warnings.some(w=>/^(subs|similar|random) unavailable$/.test(w));
+        await nothing(networkWait()>0?limitNote():unreachable?'YouTube did not respond. Please try again.':append?'No new videos found. Try Refresh or another topic.':'No videos found. Try again, choose another topic or change your sources.');return;
       }
       if(!await mounted())return;
       const before=append?visibleItems:[];
@@ -731,21 +843,19 @@
       paint(()=>{if(slots){visibleItems=[...view.items];displayed=new Set(visibleItems.map(v=>v.id));}
       else if(append&&before.length){clearSkeleton(grid);grid.append(...added.map(v=>card(v)));added.forEach(v=>displayed.add(v.id));visibleItems=[...view.items];}
       else renderView(grid,view.items);});
-      complete();status.textContent=feedStatus(view.items)+(warnings.length?' · '+warnings.join('; '):'');
-      if(append)footNote(box,Date.now()<blockedUntil?limitNote():`${added.length} video${added.length===1?'':'s'} added.`);
+      previousFeed=null;complete();status.textContent=feedStatus(view.items)+(warnings.length?' · '+warnings.join('; '):'');
+      if(append){
+        // Say why the button is about to wait, if it is.
+        checkSaved();footNote(box,`${added.length} video${added.length===1?'':'s'} added.`+(networkWait()>0&&!hasMore?' '+limitReason():''));
+      }
       applyOriginal(box);savePosition();
-      if(mode==='shuffle'&&!s.useHistory)revalidate();
     }catch(err){
       if(token!==generation||!current())return;
       if(slots&&slotItems(slots).length){
         const items=slotItems(slots);remember(items);visibleItems=items;displayed=new Set(items.map(v=>v.id));
         view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items,position:capturePosition()});
       }
-      const rateLimited=limited(err);
-      await persistState();
-      if(!current())return;
-      tell(rateLimited?limitNote():append?'Could not load more videos. Please try again.':'Could not load the mix. Try Refresh.');
-      if(!grid.querySelector('.mf-card'))restoreOriginal();
+      clearSkeleton(grid);await nothing(limited(err)?limitNote():append?'Could not load more videos. Please try again.':'Could not load videos. Please try again.');
     }finally{
       // Restore the controls first, so nothing below can leave them disabled.
       if(token===generation){busy=false;controller=null;mountTiming=null;release(box);clearSkeleton(grid);}
@@ -765,7 +875,7 @@
       const box=h('section',{id:'mixfeed','aria-label':'Mix Feed','aria-busy':'true'},
         h('div',{class:'mf-toolbar'},h('div',{class:'mf-head'},h('h2',{},'Mix Feed'),button('Shuffle','shuffle'),button('Refresh','refresh'),h('button',{class:'mf-btn',type:'button',onclick:()=>saveSettings({enabled:false})},'Turn off')),
         h('div',{class:'mf-categories',role:'group','aria-label':'Discovery categories'})),
-        h('div',{class:'mf-status',role:'status','aria-live':'polite'},'Checking YouTube session…'),h('div',{class:'mf-grid'}),
+        h('div',{class:'mf-status',role:'status','aria-live':'polite'},'Checking YouTube session…'),h('div',{class:'mf-cooldown'},h('span',{class:'mf-cooldown-text'}),h('button',{class:'mf-btn',type:'button',onclick:()=>{showOriginal=!showOriginal;applyOriginal(box);syncState(box);}})),h('div',{class:'mf-empty',role:'status'}),h('div',{class:'mf-grid'}),
         h('div',{class:'mf-footer',onpointerenter:prefetchMore},button('Load more','more'),h('div',{class:'mf-more-status',role:'status','aria-live':'polite'})),h('div',{class:'mf-toast',role:'status','aria-live':'polite'}));
       activeBox=box;syncCategories(box);needsInitialFill=true;controls(box,true);skeleton(box.querySelector('.mf-grid'),config.total);
       box.addEventListener('click',e=>{if(e.target.closest('.mf-card a'))savePosition();},true);
@@ -787,10 +897,13 @@
       if(!grid?.parentElement)return;
       if(document.querySelector('ytd-masthead')){
         unknownSince??=clock();
-        const remaining=ACCOUNT_WAIT_MS-(clock()-unknownSince);
+        // A picture that is there but not usable will not become usable by waiting.
+        const remaining=document.querySelector('ytd-masthead').querySelector('#avatar-btn img')?.getAttribute('src')?0:ACCOUNT_WAIT_MS-(clock()-unknownSince);
         if(remaining>0){if(unknownTimer===null)unknownTimer=setTimeout(()=>{unknownTimer=null;scheduleMount();},remaining);return;}
       }
     }else clearAccountWait();
+    // Tabs opened in the background load when they are first looked at.
+    if(document.hidden)return;
     needsInitialFill=false;
     // Recognized sessions may still acquire candidates before the grid exists.
     fill(activeBox);
@@ -829,6 +942,7 @@
     // apart from cards that are no longer wanted.
     const own=profileId&&changes['mixfeed:prefs:'+profileId];
     if(own&&JSON.stringify(P.cleanPrefs(own.newValue))!==JSON.stringify(prefs)){setPrefs(own.newValue);applyBlocks();}
+    if(changes['mixfeed:network'])setNetwork(changes['mixfeed:network'].newValue);
     if(profileId&&changes['mixfeed:memory:'+profileId])memory=P.cleanMemory(changes['mixfeed:memory:'+profileId].newValue);
     if(Object.keys(changes).every(k=>k.startsWith('mixfeed:')||k==='schemaVersion'))return;
     const token=++storageGeneration;
@@ -847,5 +961,5 @@
     }catch{stopObserver();teardown();}
   });
   const initToken=storageGeneration;
-  getSettings().then(s=>{if(initToken===storageGeneration){config=s;startObserver();mount();}}).catch(()=>{stopObserver();teardown();});
+  Promise.all([getSettings(),api.storage.local.get({'mixfeed:network':null})]).then(([s,saved])=>{if(initToken===storageGeneration){config=s;setNetwork(saved['mixfeed:network']);startObserver();mount();}}).catch(()=>{stopObserver();teardown();});
 })();
