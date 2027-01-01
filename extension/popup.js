@@ -3,9 +3,9 @@
   const api=browser, E=globalThis.MixFeedEngine;
   const $=id=>document.getElementById(id), status=$('status');
   const keys=['enabled','total','subsPct','similarPct','randomPct','hideOriginal','useHistory','surprisePct','minMinutes','maxMinutes','skipOpened'];
-  let interests=[],custom=[],blocks={};
+  let interests=[],custom=[],blocks={},channelIds=[];
   function read(){return E.settings({...Object.fromEntries(keys.map(k=>[k,$(k).type==='checkbox'?$(k).checked:Number($(k).value)])),interests,customCategories:custom,...blocks});}
-  function preview(){const s=read(),counts=E.quotas(E.weights(s),s.total);for(const k of E.KEYS){$(k+'Count').textContent=counts[k]+' videos';$(k+'Bar').style.width=100*counts[k]/s.total+'%';}for(const k of ['subsPct','similarPct','randomPct','total'])$(k).parentElement.querySelector('output').textContent=$(k).value;$('surpriseValue').textContent=s.surprisePct+'%';$('surprisePct').disabled=!interests.length;$('hint').textContent=s.subsPct+s.similarPct+s.randomPct?'Target counts; actual counts depend on availability.':'Enable at least one source to show a mix. Category feeds remain available.';}
+  function preview(){const s=read(),counts=E.quotas(E.weights(s),s.total);for(const k of E.KEYS){$(k+'Count').textContent=counts[k]+' videos';$(k+'Bar').style.width=100*counts[k]/s.total+'%';}for(const k of ['subsPct','similarPct','randomPct','total'])$(k).parentElement.querySelector('output').textContent=$(k).value;$('surpriseValue').textContent=s.surprisePct+'%';$('hint').textContent=s.subsPct+s.similarPct+s.randomPct?'Target counts; actual counts depend on availability.':'Enable at least one source to show a mix. Category feeds remain available.';}
   function renderInterests(){
     const list=$('interest-list');list.replaceChildren();
     for(const name of [...E.BUILTIN_CATEGORIES,...custom]){
@@ -32,8 +32,12 @@
     }
     $('unhideAll').hidden=!blocks.hiddenVideos.length;
   }
-  function renderOpened(count){$('clearOpened').textContent='Clear opened videos ('+count+')';$('clearOpened').disabled=!count;}
-  function setBlocks(key,values){blocks={...blocks,[key]:values};blocks=pickBlocks(E.settings(blocks));renderBlocks();return save({[key]:blocks[key]});}
+  function setBlocks(key,values){blocks={...blocks,[key]:values};blocks=pickBlocks(E.settings(blocks));renderBlocks();
+    if(key!=='blockedChannels')return save({[key]:blocks[key]});
+    // Unblocking a name also unblocks the channel ID saved with it.
+    const names=new Set(blocks.blockedChannels.map(E.fold));channelIds=channelIds.filter(x=>names.has(E.fold(x.name)));
+    return save({blockedChannels:blocks.blockedChannels,blockedChannelIds:channelIds});
+  }
   const pickBlocks=s=>Object.fromEntries(E.BLOCK_KEYS.map(k=>[k,s[k]]));
   function addWord(){
     const words=blocks.blockedWords,next=E.settings({blockedWords:[...words,$('blockWord').value]}).blockedWords;
@@ -43,12 +47,12 @@
   // A maximum at or below the minimum is not selectable.
   function syncLengths(){const min=Number($('minMinutes').value);for(const o of $('maxMinutes').options)o.disabled=Number(o.value)>0&&Number(o.value)<=min;$('maxMinutes').value=read().maxMinutes;}
   function saveLengths(){syncLengths();const {minMinutes,maxMinutes}=read();save({minMinutes,maxMinutes});}
-  function show(s){blocks=pickBlocks(s);renderOpened(s.openedVideos.length);renderBlocks();interests=[...s.interests];custom=[...s.customCategories];for(const k of keys){const el=$(k);if(el.type==='checkbox')el.checked=s[k];else el.value=s[k];}syncLengths();renderInterests();preview();}
+  function show(s){blocks=pickBlocks(s);channelIds=[...s.blockedChannelIds];renderBlocks();interests=[...s.interests];custom=[...s.customCategories];for(const k of keys){const el=$(k);if(el.type==='checkbox')el.checked=s[k];else el.value=s[k];}syncLengths();renderInterests();preview();}
   async function save(values){try{await api.storage.local.set(values);status.textContent='';}catch{status.textContent='Could not save settings. Please try again.';}}
   function addTopic(){
     const value=$('customTopic').value, next=E.customCategories([...custom,value]);
     if(next.length===custom.length){status.textContent='Enter a unique category of 1–40 characters (maximum 8).';return;}
     custom=next;interests=[...interests,custom.at(-1)];$('customTopic').value='';renderInterests();preview();save({customCategories:custom,interests:read().interests});
   }
-  try{show(E.settings(await api.storage.local.get(E.DEFAULTS)));for(const k of keys){$(k).addEventListener('input',preview);$(k).addEventListener('change',()=>k.endsWith('Minutes')?saveLengths():save({[k]:read()[k],...(k==='hideOriginal'?{hideOffered:true}:{})}));}$('addWord').addEventListener('click',addWord);$('blockWord').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addWord();}});$('clearOpened').addEventListener('click',()=>{renderOpened(0);save({openedVideos:[]});});$('unhideAll').addEventListener('click',()=>setBlocks('hiddenVideos',[]));$('addTopic').addEventListener('click',addTopic);$('customTopic').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addTopic();}});$('reset').addEventListener('click',async()=>{/* Block lists took effort to build, so a settings reset keeps them. */const {enabled,...defaults}=E.DEFAULTS;const {openedVideos}=await api.storage.local.get({openedVideos:[]});for(const k of [...E.BLOCK_KEYS,'openedVideos','hideOffered'])delete defaults[k];show(E.settings({...defaults,...blocks,openedVideos,enabled:read().enabled}));save(defaults);});}catch{status.textContent='Could not load settings. Reopen this popup.';}
+  try{show(E.settings(await api.storage.local.get(E.DEFAULTS)));for(const k of keys){$(k).addEventListener('input',preview);$(k).addEventListener('change',()=>k.endsWith('Minutes')?saveLengths():save({[k]:read()[k],...(k==='hideOriginal'?{hideOffered:true}:{})}));}$('addWord').addEventListener('click',addWord);$('blockWord').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addWord();}});$('unhideAll').addEventListener('click',()=>setBlocks('hiddenVideos',[]));$('addTopic').addEventListener('click',addTopic);$('customTopic').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addTopic();}});$('reset').addEventListener('click',async()=>{/* Block lists took effort to build, so a settings reset keeps them. */const {enabled,...defaults}=E.DEFAULTS;for(const k of [...E.BLOCK_KEYS,'blockedChannelIds','openedVideos','memoryDays','hideOffered'])delete defaults[k];show(E.settings({...defaults,...blocks,blockedChannelIds:channelIds,enabled:read().enabled}));save(defaults);});}catch{status.textContent='Could not load settings. Reopen this popup.';}
 })();

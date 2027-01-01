@@ -16,6 +16,9 @@
   });
   // Cost of repeating something already chosen for this batch.
   const DIVERSITY = Object.freeze({channel: 0.40, topic: 0.15, channelCap: 2, nearbyChannel: 0.60, nearbyTopic: 0.35, nearbySource: 0.12});
+  // How far lasting feedback moves a score. Dislikes count for more than likes,
+  // so the feed obeys them without narrowing to what was liked before.
+  const TASTE = Object.freeze({liked: 0.30, disliked: 0.60});
   const HALF_LIFE_DAYS = Object.freeze({subs: 14, similar: 365, random: 365});
 
   const fold = v => String(v ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -95,13 +98,14 @@
     newCreator: (v, index, ctx) => !v.channel ? 0.5 : ctx.knownCreators.has(fold(v.channel)) ? 0 : 1,
     variety: (v, index, ctx) => ctx.rng(),
   };
-  function rankingContext({interests = [], knownCreators = [], rng = Math.random} = {}) {
-    return {interests: interests.map(name => ({name, tokens: [...titleTokens(name)]})), knownCreators: new Set(knownCreators.map(fold)), rng};
+  function rankingContext({interests = [], knownCreators = [], rng = Math.random, taste = null} = {}) {
+    return {taste, interests: interests.map(name => ({name, tokens: [...titleTokens(name)]})), knownCreators: new Set(knownCreators.map(fold)), rng};
   }
   function score(v, source, index, ctx, weights = WEIGHTS) {
     let total = 0;
     for (const [signal, weight] of Object.entries(weights[source])) total += weight * SIGNALS[signal](v, index, ctx, source);
-    return total;
+    const liking = ctx.taste ? ctx.taste.score(v) : 0;
+    return total + liking * (liking > 0 ? TASTE.liked : TASTE.disliked);
   }
 
   // --- Diversity ----------------------------------------------------------
@@ -117,10 +121,12 @@
    *   weight    {source: number}, used to share out any shortfall
    *   locked    cards already on screen that belong to this batch
    *   shown     cards to diversify against without counting them
+   *   recent    videos shown lately: a Set, or a Map of ID to penalty
    *   previous  earlier batches: only near-duplicate titles are avoided
    *   strict    stop at the soft limits instead of relaxing them
    * Soft limits relax in order (topic, then channel) before a source gives way
    * to another, and unseen videos always come before recently shown ones.
+   * Videos close to something disliked are the last resort.
    * Near-duplicates are never used to fill a gap. */
   function compose({pools, target, weight, total, caps = {}, recent = new Set(), allowRecent = true, strict = false, locked = [], shown = [], previous = [], ctx}) {
     const channels = new Map(), topics = new Map(), titles = [...previous], counts = {subs: 0, similar: 0, random: 0}, result = [];
@@ -130,16 +136,17 @@
     for (const v of locked) { note(v); counts[v.src]++; result.push({v, base: score(v, v.src, result.length, ctx)}); }
     const ranked = Object.fromEntries(SOURCES.map(k => [k, (pools[k] || []).map((v, i) => ({v, base: score(v, k, i, ctx)}))]));
 
-    function take(source, repeat, channelCap, cap) {
+    const avoided = v => !!ctx.taste?.avoid(v), penalty = id => typeof recent.get === 'function' ? recent.get(id) || 0 : 0;
+    function take(source, repeat, disliked, channelCap, cap) {
       const pool = ranked[source];
       for (;;) {
         let best = -1, bestValue = -Infinity;
         for (let i = 0; i < pool.length; i++) {
           const {v, base} = pool[i];
-          if (!repeat && recent.has(v.id)) continue;
+          if (!repeat && recent.has(v.id) || !disliked && avoided(v)) continue;
           const sameChannel = channels.get(fold(v.channel)) || 0, sameTopic = topics.get(v.topic) || 0;
           if (sameChannel >= channelCap || sameTopic >= cap) continue;
-          const value = base - sameChannel * DIVERSITY.channel - sameTopic * DIVERSITY.topic;
+          const value = base - sameChannel * DIVERSITY.channel - sameTopic * DIVERSITY.topic - penalty(v.id);
           if (value > bestValue) { bestValue = value; best = i; }
         }
         if (best < 0) return false;
@@ -153,11 +160,11 @@
     const limits = source => caps[source] ?? topicCap(source, target[source]);
     const stages = strict ? [s => [DIVERSITY.channelCap, limits(s)]]
       : [s => [DIVERSITY.channelCap, limits(s)], () => [DIVERSITY.channelCap, Infinity], () => [Infinity, Infinity]];
-    for (const repeat of allowRecent ? [false, true] : [false]) {
-      for (const stage of stages) for (const k of SOURCES) while (result.length < total && counts[k] < target[k] && take(k, repeat, ...stage(k))) { /* fill quota */ }
+    for (const [repeat, disliked] of allowRecent ? [[false, false], [true, false], [true, true]] : [[false, false]]) {
+      for (const stage of stages) for (const k of SOURCES) while (result.length < total && counts[k] < target[k] && take(k, repeat, disliked, ...stage(k))) { /* fill quota */ }
       if (!strict) for (const stage of stages) while (result.length < total) {
         const order = SOURCES.filter(k => weight[k] > 0).sort((a, b) => counts[a] / weight[a] - counts[b] / weight[b]);
-        if (!order.some(k => take(k, repeat, ...stage(k)))) break;
+        if (!order.some(k => take(k, repeat, disliked, ...stage(k)))) break;
       }
     }
     return {items: arrange(result), counts};
@@ -181,7 +188,7 @@
     return out;
   }
 
-  const api = {SOURCES, WEIGHTS, DIVERSITY, ageDays, titleTokens, nearDuplicate, rankingContext, score, searchPages, relatedPages, topicCap, compose, arrange};
+  const api = {SOURCES, WEIGHTS, DIVERSITY, TASTE, ageDays, titleTokens, nearDuplicate, rankingContext, score, searchPages, relatedPages, topicCap, compose, arrange};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else globalThis.MixFeedRanking = api;
 })();

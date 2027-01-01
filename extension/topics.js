@@ -9,7 +9,7 @@
       'Indie': ['indie pop official music video', 'indie rock official music video', 'independent artist lyric video'],
       'Rock': ['alternative rock official music video', 'post punk official music video', 'classic rock official music video'],
       'Hip hop': ['rap official music video', 'underground hip hop official video', 'hip hop official music video'],
-      'Soul and R&B': ['R&B official music video', 'soul official music video', 'neo soul official music video'],
+      'Soul and R&B': ['R&B official music video', 'soul official music video', 'funk official music video'],
       'Electronic': ['house music official video', 'electronic official music video', 'synthwave official music video'],
       'Jazz': ['jazz official music video', 'modern jazz official music video', 'jazz vocal official music video'],
       'Classical': ['orchestra official music video', 'classical piano official music video', 'violin official music video'],
@@ -169,6 +169,15 @@
     ['Explained', ' explained'], ['Interviews', ' interview'], ['Reviews', ' review'], ['Behind the scenes', ' behind the scenes'], ['Tutorials', ' tutorial']];
   const subtopics = category => topicsOf.get(category) || CUSTOM_ANGLES.map(([name, suffix]) => ({name, queries: [category + suffix]}));
 
+  // Categories worth trying for someone who likes another one.
+  const ADJACENT = Object.freeze({Music: ['Art', 'Movies', 'History'], Gaming: ['Technology', 'Movies', 'Art'], Technology: ['Science', 'Gaming', 'Finance'],
+    Science: ['Technology', 'History', 'Travel'], Movies: ['Art', 'History', 'Music'], Sports: ['Fitness', 'Travel', 'Gaming'], Travel: ['Cooking', 'History', 'Science'],
+    History: ['Travel', 'Science', 'Movies'], Fitness: ['Sports', 'Cooking', 'Science'], Cooking: ['Travel', 'Fitness', 'Science'], Art: ['Music', 'Movies', 'History'],
+    Finance: ['Technology', 'History', 'Science']});
+  // Liked topics are searched more often, so they need more ways to ask.
+  const DEEPER = ['', ' documentary', ' explained', ' underrated'];
+  const deeper = (category, topic) => category === 'Music' ? topic.queries : DEEPER.flatMap(x => topic.queries.map(q => q.endsWith(x) ? q : q + x));
+
   // Least recently used, with ties broken at random. History is an ordered set of searches.
   function leastRecent(options, lastUse, rng) {
     let best = [], oldest = Infinity;
@@ -181,36 +190,79 @@
   const MAX_SEARCH_HISTORY = 400;
 
   /* Choose the next search and remember it. Rotates through categories, then
-   * subtopics, then searches, so consecutive calls differ as much as possible. */
-  function planSearch({category = 'All', interests = [], surprisePct = 20}, history, rng = Math.random) {
+   * subtopics, then searches, so consecutive calls differ as much as possible.
+   * Lasting preferences shift the odds: topics the user never wants are not
+   * searched, disliked ones rarely, and liked ones more often but never for most
+   * searches. "surprisePct" always stays reserved for something else, half of it
+   * close to what the user likes and half anywhere. */
+  const LIKED = 0.15, LIKED_SHARE = 0.35, LEARNED_SHARE = 0.5, COOLDOWN = 3;
+  function planSearch({category = 'All', interests = [], customCategories = [], surprisePct = 20, taste = null}, history, rng = Math.random) {
     const order = new Map([...history].map((query, i) => [query, i]));
     const queryUse = query => order.get(query) ?? -1;
     const topicUse = topic => Math.max(...topic.queries.map(queryUse));
     const categoryUse = name => Math.max(...subtopics(name).map(topicUse));
+    const opinion = (name, topic) => taste ? taste.topicScore(name + '/' + topic.name) : 0;
+    const open = name => subtopics(name).filter(topic => !taste?.blockedTopics.has(name + '/' + topic.name));
+    const latest = new Set([...history].slice(-COOLDOWN));
+    const rested = (name, topic) => !deeper(name, topic).some(q => latest.has(q));
 
-    let choices, interest = '';
+    // Topics learned from feedback, if their category still exists.
+    const known = new Set([...CATEGORIES, BROAD, ...customCategories]);
+    const liked = !taste || category !== 'All' ? [] : taste.topics.filter(x => x.score > LIKED && known.has(categoryOf(x.topic))).map(x => {
+      const name = categoryOf(x.topic), topic = open(name).find(t => name + '/' + t.name === x.topic);
+      return topic && {name, topic};
+    }).filter(Boolean);
+    const finish = (name, topic, reason, interest = '', near = '') => {
+      const fond = opinion(name, topic) > LIKED, query = leastRecent(fond ? deeper(name, topic) : topic.queries, queryUse, rng);
+      history.delete(query); history.add(query);
+      while (history.size > MAX_SEARCH_HISTORY) history.delete(history.values().next().value);
+      return {query, topic: name + '/' + topic.name, category: name, interest, reason, near};
+    };
+
+    let choices, interest = '', reason = 'search', near = '';
     if (category !== 'All' && category !== 'Discovery') choices = [category];
     else {
-      const everything = [...CATEGORIES, BROAD];
+      const everything = [...CATEGORIES, BROAD].filter(name => open(name).length);
       const personal = category === 'All' && interests.length > 0;
-      if (personal && rng() * 100 >= surprisePct) choices = interests;
+      const surprise = (personal || liked.length > 0) && rng() * 100 < surprisePct;
+      if (liked.length && !surprise) {
+        // Without chosen interests, trust grows with the number of liked topics.
+        const share = personal ? LIKED_SHARE : Math.min(LEARNED_SHARE, 0.2 * liked.length), ready = liked.filter(x => rested(x.name, x.topic));
+        if (ready.length && rng() < share) {
+          const {name, topic} = leastRecent(ready, x => topicUse({queries: deeper(x.name, x.topic)}), rng);
+          return finish(name, topic, 'liked');
+        }
+      }
+      if (personal && !surprise) choices = interests;
       else {
-        choices = personal ? everything.filter(name => !interests.includes(name)) : everything;
+        const anchors = [...new Set([...interests, ...liked.map(x => x.name)])];
+        const adjacent = !surprise ? [] : anchors.flatMap(a => (ADJACENT[a] || []).filter(name => !anchors.includes(name) && everything.includes(name)).map(name => ({name, near: a})));
+        if (adjacent.length && rng() < 0.5) {
+          const pick = leastRecent(adjacent, x => categoryUse(x.name), rng);
+          choices = [pick.name]; reason = 'adjacent'; near = pick.near;
+        } else {
+          const rest = personal ? everything.filter(name => !interests.includes(name)) : everything;
+          choices = rest.length ? rest : [...CATEGORIES, BROAD];
+        }
       }
     }
     const chosen = leastRecent(choices, categoryUse, rng);
-    if (choices === interests) interest = chosen;
-    const topic = leastRecent(subtopics(chosen), topicUse, rng), query = leastRecent(topic.queries, queryUse, rng);
-    history.delete(query); history.add(query);
-    while (history.size > MAX_SEARCH_HISTORY) history.delete(history.values().next().value);
-    return {query, topic: chosen + '/' + topic.name, category: chosen, interest};
+    if (choices === interests) { interest = chosen; reason = 'interest'; }
+    let topics = open(chosen);
+    if (!topics.length) topics = subtopics(chosen);
+    // The more a topic is disliked, the more often it is passed over.
+    const welcome = topics.filter(topic => { const n = opinion(chosen, topic); return n >= 0 || rng() >= -1.2 * n; });
+    if (welcome.length) topics = welcome;
+    const fond = topics.filter(topic => opinion(chosen, topic) > LIKED && rested(chosen, topic));
+    const topic = fond.length && rng() < LIKED_SHARE ? leastRecent(fond, t => topicUse({queries: deeper(chosen, t)}), rng) : leastRecent(topics, topicUse, rng);
+    return finish(chosen, topic, reason, interest, near);
   }
 
   // "seed:<video ID>" marks related videos that share a starting point.
   const seedTopic = id => 'seed:' + id;
   const categoryOf = topic => typeof topic === 'string' && !topic.startsWith('seed:') && topic.includes('/') ? topic.slice(0, topic.lastIndexOf('/')) : '';
 
-  const api = {CATEGORIES, BROAD, MAX_SEARCH_HISTORY, subtopics, planSearch, seedTopic, categoryOf};
+  const api = {CATEGORIES, BROAD, ADJACENT, MAX_SEARCH_HISTORY, subtopics, planSearch, seedTopic, categoryOf};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else globalThis.MixFeedTopics = api;
 })();

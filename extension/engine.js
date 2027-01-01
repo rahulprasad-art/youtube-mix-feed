@@ -3,7 +3,7 @@
   'use strict';
   const node=typeof module!=='undefined'&&module.exports;
   const T=node?require('./topics.js'):globalThis.MixFeedTopics, R=node?require('./ranking.js'):globalThis.MixFeedRanking;
-  const DEFAULTS = Object.freeze({enabled:false, total:24, subsPct:40, similarPct:35, randomPct:25, hideOriginal:false, useHistory:false, interests:[], customCategories:[], surprisePct:20, hiddenVideos:[], blockedChannels:[], blockedWords:[], minMinutes:0, maxMinutes:0, skipOpened:true, openedVideos:[], hideOffered:false});
+  const DEFAULTS = Object.freeze({enabled:false, total:24, subsPct:40, similarPct:35, randomPct:25, hideOriginal:false, useHistory:false, interests:[], customCategories:[], surprisePct:20, hiddenVideos:[], blockedChannels:[], blockedChannelIds:[], blockedWords:[], minMinutes:0, maxMinutes:0, skipOpened:true, openedVideos:[], memoryDays:30, hideOffered:false});
   const KEYS = ['subs','similar','random'];
   const clamp = (v, min, max, fallback) => Number.isFinite(Number(v)) ? Math.min(max, Math.max(min, Math.round(Number(v)))) : fallback;
   function settings(raw = {}) {
@@ -19,6 +19,8 @@
     s.hiddenVideos=cleanHidden(s.hiddenVideos);
     s.openedVideos=cleanOpened(s.openedVideos);
     s.blockedChannels=cleanNames(s.blockedChannels,MAX_CHANNELS,200);
+    s.blockedChannelIds=cleanChannelIds(s.blockedChannelIds);
+    s.memoryDays=MEMORY_CHOICES.includes(Number(s.memoryDays))?Number(s.memoryDays):DEFAULTS.memoryDays;
     s.blockedWords=cleanNames(s.blockedWords,MAX_WORDS,60);
     s.minMinutes=clamp(s.minMinutes,0,600,0);s.maxMinutes=clamp(s.maxMinutes,0,600,0);
     if(s.maxMinutes&&s.maxMinutes<=s.minMinutes)s.maxMinutes=0;
@@ -26,6 +28,13 @@
   }
   // User blocks. Hidden videos keep a title only so the popup can list them.
   const MAX_HIDDEN=1000, MAX_CHANNELS=500, MAX_WORDS=100;
+  // How long a recommended video counts as seen. 0 records nothing new.
+  const MEMORY_CHOICES=Object.freeze([0,7,14,30,90]);
+  /* Stored settings version. Every change so far only adds keys, so nothing is
+   * rewritten or removed: the opened-video list from before accounts were kept
+   * apart stays as it is, and is never copied into an account. */
+  const SCHEMA=2;
+  function migrate(raw){return Number.isInteger(raw?.schemaVersion)&&raw.schemaVersion>=SCHEMA?{}:{schemaVersion:SCHEMA};}
   const BLOCK_KEYS=Object.freeze(['hiddenVideos','blockedChannels','blockedWords']);
   const fold=v=>String(v??'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
   function cleanNames(raw,max,length){
@@ -36,6 +45,11 @@
       seen.add(key);out.push(v);if(out.length===max)break;
     }
     return out;
+  }
+  function cleanChannelIds(raw){
+    const byId=new Map();
+    for(const x of Array.isArray(raw)?raw:[]){const id=channelId(x?.id),name=cleanLabel(x?.name);if(id&&name&&name.length<=200){byId.delete(id);byId.set(id,{id,name});}}
+    return [...byId.values()].slice(-MAX_CHANNELS);
   }
   function cleanHidden(raw){
     const byId=new Map();
@@ -55,9 +69,13 @@
     return new RegExp((bound(chars[0])?'(?<!'+edge+')':'')+escaped+(bound(chars.at(-1))?'(?!'+edge+')':''),'u');
   }
   // True when the user has hidden this video, its channel or a word in its title.
+  // A channel blocked with its ID stays blocked after a rename, and does not
+  // block a different channel that happens to share the name.
   function blockFilter(s){
+    const channelIds=new Set((s.blockedChannelIds||[]).map(x=>x.id)),identified=new Set((s.blockedChannelIds||[]).map(x=>fold(x.name)));
+    const byChannel=v=>{const id=channelId(v.channelId);return !!id&&channelIds.has(id)||!!v.channel&&channels.has(fold(v.channel))&&!(id&&identified.has(fold(v.channel)));};
     const ids=new Set((s.hiddenVideos||[]).map(v=>v.id)),channels=new Set((s.blockedChannels||[]).map(fold)),words=(s.blockedWords||[]).map(wordPattern);
-    return v=>ids.has(v.id)||channels.size>0&&!!v.channel&&channels.has(fold(v.channel))||words.length>0&&words.some(w=>w.test(fold(v.title)));
+    return v=>ids.has(v.id)||byChannel(v)||!!s.taste?.blocked(v)||words.length>0&&words.some(w=>w.test(fold(v.title)));
   }
   function durationSeconds(duration){
     const parts=String(duration||'').split(':');
@@ -66,7 +84,7 @@
   // Livestreams have no length, so a length limit hides them. Videos whose
   // length is unknown stay: a YouTube format change must not empty the feed.
   function allowFilter(s){
-    const opened=new Set(s.skipOpened?s.openedVideos:[]);
+    const opened=new Set(s.skipOpened?[...(s.openedVideos||[]),...(s.openedIds||[])]:[]);
     const blocked=blockFilter(s),min=(s.minMinutes||0)*60,max=(s.maxMinutes||0)*60;
     return v=>{
       if(blocked(v)||opened.has(v.id))return false;
@@ -148,7 +166,7 @@
       if(!validId(v.id)||!v.title||used.has(v.id)||!allowed(v))return false;
       used.add(v.id);return true;
     })]));
-    const ctx=R.rankingContext({interests:s.category==='All'?s.interests:[],knownCreators:(src.subs||[]).map(v=>v.channel).filter(Boolean),rng});
+    const ctx=R.rankingContext({interests:s.category==='All'?s.interests:[],knownCreators:(src.subs||[]).map(v=>v.channel).filter(Boolean),rng,taste:s.taste});
     const {items,counts}=R.compose({pools,target,weight:w,total:s.total,caps,recent,allowRecent,strict,locked:keep,shown,previous,ctx});
     return {items,counts,target};
   }
@@ -268,7 +286,7 @@
   const validAccountKey=k=>typeof k==='string'&&/^(guest|avatar:[a-f0-9]{64}|unknown:[a-f0-9-]{36})$/.test(k);
   // A local, best-effort account hint. Strip only Google's image size suffix.
   function avatarHint(src){
-    try{const u=new URL(src);if(u.protocol!=='https:'||!/(^|\.)googleusercontent\.com$|(^|\.)ggpht\.com$/.test(u.hostname))return '';if(!/^\/(?:a|a-|ytc|yti)\//.test(u.pathname))return '';return u.origin+u.pathname.replace(/=s\d+[^/]*$/,'');}catch{return '';}
+    try{const u=new URL(src);if(/default[-_]user/i.test(u.pathname))return '';if(u.protocol!=='https:'||!/(^|\.)googleusercontent\.com$|(^|\.)ggpht\.com$/.test(u.hostname))return '';if(!/^\/(?:a|a-|ytc|yti)\//.test(u.pathname))return '';return u.origin+u.pathname.replace(/=s\d+[^/]*$/,'');}catch{return '';}
   }
   const CACHE_KEYS=['subs','history','similar','random'];
   function cacheFresh(entry,now=Date.now()){
@@ -286,7 +304,7 @@
     if(key!=='subs'&&w.subs>0)for(const v of src.subs||[])blocked.add(v.id);
     if(key==='random'&&w.similar>0)for(const v of src.similar||[])blocked.add(v.id);
     const allowed=allowFilter(s);
-    const available=(src[key]||[]).filter(v=>validId(v.id)&&v.title&&!blocked.has(v.id)&&allowed(v));
+    const available=(src[key]||[]).filter(v=>validId(v.id)&&v.title&&!blocked.has(v.id)&&allowed(v)&&!s.taste?.avoid(v));
     const unique=new Map(available.map(v=>[v.id,v]));
     const channels=new Set([...unique.values()].map(v=>v.channel).filter(Boolean));
     // Avoid unnecessary extra requests for a tiny quota, but prefer several creators.
@@ -314,11 +332,11 @@
     const failure=results.find(r=>r.status==='rejected');if(failure)throw failure.reason;
   }
   const pickN=(arr,n)=>shuffle(arr).slice(0,n);
-  async function acquireSources(s,{cache,recent,seedHistory,signal,metrics,read,readRelated,nextSearch,limited,onSource=()=>{}}, {cachedOnly=false,allowStale=false,extend=false,targets=[],historyOnly=false,excluded=new Set()}={}) {
+  async function acquireSources(s,{cache,recent,seen=null,seedHistory,likedSeeds=new Set(),signal,metrics,read,readRelated,nextSearch,limited,onSource=()=>{}}, {cachedOnly=false,allowStale=false,extend=false,targets=[],historyOnly=false,excluded=new Set()}={}) {
     const out=cachedSources(cache,s,cachedOnly&&allowStale), warnings=[],needed=neededSources(s), attempts={similar:0,random:0};
     const like=likeSeed(s.category);
     const failed=new Set(),isBlocked=blockFilter(s),allowed=allowFilter(s);
-    const recentIds=new Set([...recent].filter(([,t])=>Date.now()-t<RECENT_TTL).map(([id])=>id));
+    const recentIds=seen||new Set([...recent].filter(([,t])=>Date.now()-t<RECENT_TTL).map(([id])=>id));
     for(const k of needed){
       const fresh=cacheFresh(cache.get(k)),usable=cachedOnly&&allowStale&&cacheUsable(cache.get(k),k,s.useHistory);
       if(fresh||usable){metrics.cacheHits++;onSource(k,out,fresh?'cache':'stale');}
@@ -331,12 +349,17 @@
       out[k]=merged.slice(0,k==='history'?40:160);
       cache.set(k,{items:out[k],time:append&&old.length?cache.get(k).time:Date.now()});
     }
-    const wrote=new Set();
+    const wrote=new Set();let stopped=false;
     async function get(k,fn,append=false){
       if(signal.aborted)throw new Error('Cancelled');
       let items;
       try{items=await fn();if(signal.aborted)throw new Error('Cancelled');}
-      catch(err){if(!signal.aborted)onSource(k,out,'error');if(signal.aborted||limited(err))throw err;warnings.push(k+' unavailable');failed.add(k);return false;}
+      catch(err){
+        if(!signal.aborted)onSource(k,out,'error');
+        if(signal.aborted)throw err;
+        // Keep pages that arrived before a limit, but ask for nothing more.
+        if(limited(err)){if(!wrote.has(k))throw err;stopped=true;return false;}
+        warnings.push(k+' unavailable');failed.add(k);return false;}
       // Parallel pages of one source add to each other, whichever arrives first.
       merge(k,items,append||wrote.has(k));wrote.add(k);onSource(k,out,'network');return true;
     }
@@ -348,16 +371,25 @@
         return pickN(out.similar.filter(v=>!isBlocked(v)&&!seedHistory.has(v.id)).slice(0,12),1).map(v=>v.id);
       }
       const history=out.history.slice(0,15).filter(v=>!seedHistory.has(v.id)&&!isBlocked(v));
-      const subs=out.subs.filter(v=>!isBlocked(v)).slice(0,40).filter(v=>!seedHistory.has(v.id));
+      const subs=out.subs.filter(v=>!isBlocked(v)&&!s.taste?.avoid(v)).slice(0,40).filter(v=>!seedHistory.has(v.id));
       const h=pickN(history,3),b=pickN(subs,4);
       return [...new Set((attempts.similar%2?[...b,...h]:[...h,...b]).map(v=>v.id))];
+    }
+    // One related page per feed may start from a liked video.
+    function likedSeed(others){
+      if(like||!s.taste)return null;
+      const unused=s.taste.seeds.filter(v=>!likedSeeds.has(v.id)&&!seedHistory.has(v.id)&&!isBlocked(v)).slice(0,20);
+      if(!unused.length||others.length&&(pages('similar')>1?attempts.similar!==1:Math.random()>=0.4))return null;
+      return pickN(unused,1)[0];
     }
     async function one(k){
       if(signal.aborted)throw new Error('Cancelled');
       const append=attempts[k]>0||extend||cacheFresh(cache.get(k));
-      let id;
+      let id,liked=null;
       if(k==='similar'){
-        let pool=seeds();if(!pool.length&&!extend&&!attempts[k]){seedHistory.clear();pool=seeds();}
+        let pool=seeds();
+        if((liked=likedSeed(pool))){likedSeeds.add(liked.id);pool=[liked.id];}
+       if(!pool.length&&!extend&&!attempts[k]){seedHistory.clear();pool=seeds();}
         id=pool[0];if(!id){if(!extend&&!attempts[k]){merge(k,[],false);onSource(k,out,'empty');}return false;}
         seedHistory.add(id);
       }
@@ -365,13 +397,13 @@
       return get(k,async()=>{
         // Keep YouTube's order on each page; ranking uses it as a relevance signal.
         if(k==='random'){
-          const {query,topic,category,interest}=nextSearch();
-          const why=interest?'From your interest: '+interest:'From the search “'+query+'”';
+          const {query,topic,category,interest,reason,near}=nextSearch();
+          const why=interest?'From your interest: '+interest:reason==='liked'?'From a topic you like: '+topic.slice(topic.lastIndexOf('/')+1):reason==='adjacent'?'Close to your interest in '+near+': “'+query+'”':'From the search “'+query+'”';
           const items=await read('/results?search_query='+encodeURIComponent(query),60,'random');
           return (category==='Music'?items.filter(isSong):items).filter(allowed).slice(0,24).map((v,rank)=>({...v,why,topic,rank}));
         }
         const title=[...out.subs,...out.similar].find(v=>v.id===id)?.title;
-        const why=id===like?'':title?'Because of “'+title+'”':out.history.some(v=>v.id===id)?'From your watch history':'';
+        const why=id===like?'':liked?'Because you liked “'+liked.title+'”':title?'Because of “'+title+'”':out.history.some(v=>v.id===id)?'From your watch history':'';
         return (await readRelated(id)).filter(v=>v.id!==like).map((v,rank)=>({...v,why,topic:id===like?'':T.seedTopic(id),rank}));
       },append);
     }
@@ -387,7 +419,7 @@
     // Ask for another page only when the quota or creator diversity is short.
     // Fresh cached pools are not automatically expanded on an ordinary cache hit.
     const max=extend?2:4;
-    for(let round=1;round<max;round++){
+    for(let round=1;round<max&&!stopped;round++){
       const keys=['similar','random'].filter(k=>wanted(k)&&!failed.has(k)&&attempts[k]>0&&attempts[k]<max&&needsMore(out,s,k,excluded,recentIds));
       if(!keys.length)break;
       const results=await Promise.allSettled(keys.map(one));
@@ -418,7 +450,7 @@
     const recent=(Array.isArray(raw.recent)?raw.recent:[]).filter(pair=>Array.isArray(pair)&&validId(pair[0])&&Number.isFinite(pair[1])&&pair[1]<=now&&now-pair[1]<RECENT_TTL).sort((a,b)=>a[1]-b[1]).slice(-500);
     const strings=(a,n)=>Array.isArray(a)?[...new Set(a.filter(x=>typeof x==='string'&&x.length<=100))].slice(-n):[];
     const past=t=>Number.isFinite(t)&&t>=0&&t<=now?t:0;
-    return {cache,recent,category:typeof raw.category==='string'&&raw.category.length<=40?raw.category:'All',view:cleanView(raw.view,now),like:cleanLike(raw.like),topics:strings(raw.topics,T.MAX_SEARCH_HISTORY),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt),blockedUntil:Number.isFinite(raw.blockedUntil)&&raw.blockedUntil>now?Math.min(raw.blockedUntil,now+60000):0};
+    return {cache,recent,category:typeof raw.category==='string'&&raw.category.length<=40?raw.category:'All',view:cleanView(raw.view,now),like:cleanLike(raw.like),topics:strings(raw.topics,T.MAX_SEARCH_HISTORY),likedSeeds:strings(raw.likedSeeds,100).filter(validId),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt),blockedUntil:Number.isFinite(raw.blockedUntil)&&raw.blockedUntil>now?Math.min(raw.blockedUntil,now+60000):0};
   }
   // New lockup renderers put duration in thumbnail badges rather than metadata.
   // Only inspect thumbnail badge objects, never titles or view counts.
@@ -455,7 +487,7 @@
     }
     throw new Error('YouTube page data unavailable');
   }
-  const api={ageDays:R.ageDays,MAX_OPENED,likeSeed,findChannelId,channelId,cleanLike,MAX_HIDDEN,MAX_CHANNELS,MAX_WORDS,BLOCK_KEYS,fold,blockFilter,allowFilter,BUILTIN_CATEGORIES,MAX_CUSTOM,customCategories,categories,categoryName,categorySettings,discoveryScope,scopedCache,isSong,progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
+  const api={MEMORY_CHOICES,SCHEMA,migrate,ageDays:R.ageDays,MAX_OPENED,likeSeed,findChannelId,channelId,cleanLike,MAX_HIDDEN,MAX_CHANNELS,MAX_WORDS,BLOCK_KEYS,fold,blockFilter,allowFilter,BUILTIN_CATEGORIES,MAX_CUSTOM,customCategories,categories,categoryName,categorySettings,discoveryScope,scopedCache,isSong,progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else globalThis.MixFeedEngine=api;
 })();
