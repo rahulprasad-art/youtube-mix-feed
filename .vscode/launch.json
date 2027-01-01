@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Mix Feed in Firefox",
+      "type": "firefox",
+      "request": "launch",
+      "reAttach": true,
+      "url": "https://www.youtube.com/",
+      "addonPath": "${workspaceFolder}/extension",
+      "reloadOnChange": {
+        "watch": "${workspaceFolder}/extension/**/*",
+        "debounce": 1000
+      }
+    }
+  ]
+}
