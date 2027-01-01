@@ -1,0 +1,32 @@
+# Written before Prettier was added. They stay as they are, so that changes to them
+# remain readable. New files are checked. To adopt Prettier for one of these, format
+# it in a commit of its own and remove it here.
+CHANGELOG.md
+README.md
+docs/upgrade-plan.md
+.github/workflows/
+extension/background.js
+extension/content.js
+extension/engine.js
+extension/manifest.json
+extension/network.js
+extension/popup-preferences.js
+extension/popup.css
+extension/popup.html
+extension/popup.js
+extension/preferences.js
+extension/privacy.html
+extension/ranking.js
+extension/styles.css
+extension/topics.js
+tests/background.test.js
+tests/content.test.js
+tests/engine.test.js
+tests/network.test.js
+tests/performance.test.js
+tests/preferences.test.js
+tests/progressive.test.js
+tests/ranking.test.js
+tests/validate-manifest.js
+
+web-ext-artifacts/

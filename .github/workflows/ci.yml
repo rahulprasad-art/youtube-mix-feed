@@ -10,17 +10,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Validate JavaScript syntax
-        run: for file in extension/*.js; do node --check "$file" || exit 1; done
+          cache: npm
+      - name: Install development tools
+        run: npm ci --ignore-scripts
+      - name: Lint JavaScript
+        run: npm run lint
+      - name: Check formatting of new files
+        run: npm run format:check
       - name: Run regression tests
-        run: node --test tests/*.test.js
+        run: npm test
       - name: Validate manifest references
-        run: node tests/validate-manifest.js
+        run: npm run validate
       - name: Firefox extension lint
-        run: npx --yes web-ext@10.6.0 lint --source-dir extension
+        run: npm run lint:firefox
       - name: Build unsigned Firefox package
         if: startsWith(github.ref, 'refs/tags/v')
-        run: npx --yes web-ext@10.6.0 build --source-dir extension --artifacts-dir web-ext-artifacts
+        run: npm run build
       - name: Store release package as workflow artifact
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
