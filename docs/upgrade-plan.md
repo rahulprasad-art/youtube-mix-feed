@@ -7,8 +7,8 @@ Each phase is finished and checked before the next one starts.
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | Ranking, subtopics, diversity, duplicate prevention | Done in 1.6.0 |
-| 2 | Lasting feedback, topic and creator preferences, recommendation memory, adjacent discovery | Next |
-| 3 | Presets, navigation, Fresh feed, cards, homepage filters | Planned |
+| 2 | Lasting feedback, topic and creator preferences, recommendation memory, adjacent discovery | Done in 1.7.0 |
+| 3 | Presets, navigation, Fresh feed, cards, homepage filters | Next |
 | 4 | Popup redesign, preference and category management, onboarding | Planned |
 | 5 | Profiling, Firefox compatibility, accessibility, privacy review | Planned |
 
@@ -18,11 +18,13 @@ Each phase is finished and checked before the next one starts.
 | --- | --- | --- |
 | Topic catalogue, search planning | `extension/topics.js` | `planSearch()` rotates categories, subtopics and searches |
 | Scoring, diversity, ordering | `extension/ranking.js` | `WEIGHTS`, `DIVERSITY`, `score()`, `compose()`, `arrange()` |
+| Feedback records, taste, memory | `extension/preferences.js` | `change()`, `taste()`, `addShown()`, `shownWithin()` |
 | Settings, blocks, quotas, caches, acquisition | `extension/engine.js` | `mix()` filters, then calls `compose()` |
 | Page parsing, requests, rendering | `extension/content.js` | `parseRenderer()`, `fill()`, `card()` |
-| Per-tab session state, opened videos | `extension/background.js` | `claim`, `save`, `position`, `reset`, `opened` |
+| Per-tab session state | `extension/background.js` | `claim`, `save`, `position`, `reset` |
+| Per-account profiles, upgrade step | `extension/background.js` | `feedback`, `shown`, `opened`, and the popup's `profiles`, `edit`, `forget`, `delete`, `adopt` |
 
-`topics.js`, `ranking.js` and `engine.js` use no DOM, network or storage, and run directly in the tests.
+`topics.js`, `ranking.js`, `preferences.js` and `engine.js` use no DOM, network or storage, and run directly in the tests.
 
 ## Phase 1: what changed
 
@@ -33,14 +35,18 @@ Each phase is finished and checked before the next one starts.
 
 A video's topic means "found by this search". Videos from subscriptions have no topic, and the code does not guess one.
 
-## Phase 2: plan
+## Phase 2: what changed
 
-1. Add a schema version and a pure `migrate()` in `engine.js`, run by `background.js`. Keep every existing key and consent choice.
-2. Add `extension/preferences.js`: liked and disliked videos, creators and topics, each with Undo and a single reset.
-3. Add feedback signals to `WEIGHTS`. Apply topic blocks in `allowFilter()`, so fallbacks cannot bring them back.
-4. Match channels by ID when known, and by name otherwise. `channelId` is already collected.
-5. Keep recommended, opened, watched, hidden and liked as separate records, with limits and expiry.
-6. Add adjacent categories and an exploration level to `planSearch()`.
+- **Only what the user said is stored.** `taste()` works out topic, creator and title scores from those entries each time. Removing an entry therefore removes its whole effect.
+- **Ranking.** Taste adds up to 0.30 to a score or takes away up to 0.60. Videos below `AVOID` are used only after unseen and repeated videos run out.
+- **Hard blocks.** Hidden videos, disliked videos, blocked channels and words, and refused topics are removed before ranking, so no fallback can bring them back.
+- **Discovery.** Liked topics get at most 35% of searches beside chosen interests, or at most half without them, and rest for three searches after each use. Half of the unexpected searches go to adjacent categories.
+- **Similar videos.** One related page per feed may start from a liked video.
+- **Memory.** Recommended and opened videos are separate lists with a day, a limit and an expiry. "Watched" is not stored, because Mix Feed has no reliable evidence of it.
+- **Accounts.** Each account has its own profile, named by a salted hash. Profiles are never joined automatically. Hidden and blocked lists stay shared, so a block holds everywhere.
+- **Upgrade.** Schema version 2 only adds keys. The older list of opened videos still applies and is not copied into any account.
+
+In a simulated month of daily use, liking one topic raised it from 0% to 19% of discovery videos. Discovery covered 44 topics instead of 50, with no extra requests. Remembering recommendations cut repeats from 2.2% to 0%.
 
 ## Phases 3 to 5: plan
 
@@ -53,7 +59,7 @@ A video's topic means "found by this search". Videos from subscriptions have no 
 
 | Risk | Handling |
 | --- | --- |
-| **Account isolation.** Hidden, blocked and opened lists are shared by all YouTube accounts in the Firefox profile. Lasting memory would mix people. | Decide before Phase 2. The only local account hint is a hash of the profile picture, which changes when the picture changes and is missing for some accounts. |
+| **Account isolation.** The only local account hint is the profile picture. It changes when the picture changes, and is missing for some accounts. | A new picture starts an empty profile, and the user can move the old one. Without a hint, nothing is saved. |
 | **Privacy.** Lasting preferences reveal interests. | Local only, viewable and erasable. Opening a video is never treated as liking it. |
 | **Request volume.** More topics need more searches at first. | At most four pages at a time and four per source. Unused videos supply later batches. |
 | **YouTube format changes.** Page data is undocumented. | Unknown values are neutral. YouTube's own feed stays available. |

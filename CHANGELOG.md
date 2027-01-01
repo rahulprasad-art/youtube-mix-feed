@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.7.0 — Lasting preferences
+Phase 2 of the [recommendation upgrade](docs/upgrade-plan.md).
+- Add lasting feedback to the video menu: I like this, Less like this, Favourite channel, Not interested in this topic, and Why this video? Each choice has Undo.
+- Use that feedback when ranking videos, planning searches and choosing starting points for similar videos. Liked topics are searched more often, but never for most searches. Disliked videos are a last resort, and refused topics are never searched or shown.
+- Spend half of the unexpected searches close to topics you like, and half anywhere.
+- Remember recommended videos for 30 days (adjustable, or off) and prefer ones you have not seen. Older ones may return.
+- Keep preferences and memory separately for each YouTube account. An account that cannot be recognized saves nothing.
+- Add "Your preferences" to the popup: review, change or remove every entry, clear the memory, or reset everything learned. After changing your profile picture you can move your old preferences yourself.
+- Block channels by channel ID when YouTube provides one, so a block survives a rename.
+- Keep all existing settings, block lists and consent choices. Videos opened before this version are still skipped.
+- Replace a Music search that returned no recognizable songs.
+- No new permissions. Signed-in YouTube verification remains pending.
+
+## 1.6.1 — Load more fix
+- Fix Load more doing nothing when clicked soon after the last batch was loaded or prepared. Every click now shows progress, then adds videos or explains why not, beside the button.
+- Treat YouTube's redirect to its "unusual traffic" page as a temporary limit and wait, instead of sending more requests.
+- Keep videos that arrived before a limit or a lost connection, and stop repeating requests that just failed.
+- Limit how long a click can wait, so the button always becomes usable again.
+
 ## 1.6.0 — Ranked recommendations
 Phase 1 of the [recommendation upgrade](docs/upgrade-plan.md).
 - Rank candidates by page position, freshness, interests and new creators instead of picking at random. View counts are not used.

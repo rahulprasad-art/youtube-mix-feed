@@ -1,13 +1,15 @@
 // Mix Feed for YouTube — independent, local-only recommendation controls.
 (() => {
   'use strict';
-  const E = globalThis.MixFeedEngine, T = globalThis.MixFeedTopics;
+  const E = globalThis.MixFeedEngine, T = globalThis.MixFeedTopics, P = globalThis.MixFeedPreferences;
   const {DEFAULTS, validId, initialData, mix, settings: normalize} = E;
   const text = t => t?.simpleText ?? t?.runs?.map(r=>r.text).join('') ?? '';
   const HOME = 'ytd-browse[page-subtype="home"]:not([hidden]) ytd-rich-grid-renderer';
   const REFRESH_MS = 5000;
-  const MORE_FETCH_MS = 3000;
-  const cache = new Map(), recent = new Map(), topicHistory = new Set(), seedHistory = new Set();
+  // Spacing for background preparation only. A click on Load more is never refused.
+  // A click waits at most MORE_WAIT_MS for YouTube, then uses whatever has arrived.
+  const PREPARE_GAP_MS = 3000, MORE_WAIT_MS = 12000, MESSAGE_MS = 4000;
+  const cache = new Map(), recent = new Map(), topicHistory = new Set(), seedHistory = new Set(), likedSeeds = new Set();
   let generation=0, controller=null, activeBox=null, original=null, refreshAt=0, displayed=new Set(), config=DEFAULTS;
   let busy=false, mountTimer=null, storageGeneration=0, blockedUntil=0, moreAt=0, navigating=false, frame=0, observing=false;
   const api=browser;
@@ -18,7 +20,21 @@
   let revalidationJob=null,unknownTimer=null,unknownSince=null;
   const ACCOUNT_WAIT_MS=600;
   let activeCategory='All',savedCategory='All',like=null;
-  const effective=()=>E.categorySettings(config,activeCategory);
+  // Lasting preferences and memory of the recognized account. For an account that
+  // is not recognized they live only in this page and are never saved.
+  let prefs=P.cleanPrefs(),memory=P.cleanMemory(),taste=P.taste(prefs),profileId=null,savedAccount=null;
+  const setPrefs=next=>{prefs=P.cleanPrefs(next);taste=P.taste(prefs);};
+  function loadProfile(profile){profileId=profile?.id||null;setPrefs(profile?.prefs);memory=P.cleanMemory(profile?.memory);}
+  const personal=s=>Object.assign(s,{taste,openedIds:memory.opened.map(x=>x[0])});
+  const effective=()=>personal(E.categorySettings(config,activeCategory));
+  const isBlocked=()=>E.blockFilter({...config,taste});
+  // Videos to leave out while there are others: this hour's, and those recommended
+  // within the chosen number of days. The value orders them if they are needed.
+  function seen(){
+    const out=P.shownWithin(memory,config.memoryDays);
+    for(const [id,t] of recent)if(Date.now()-t<E.RECENT_TTL)out.set(id,0.4);
+    return out;
+  }
   let mountNotice=null,mountTiming=null,observedMasthead=null,needsInitialFill=false;
   // Never read cookies, email addresses, or account names. The visible avatar
   // URL is used only in this document; the broker receives a SHA-256 hint.
@@ -55,26 +71,30 @@
     recent.clear();for(const [id,t] of state.recent)recent.set(id,t);
     topicHistory.clear();for(const t of state.topics)topicHistory.add(t);
     seedHistory.clear();for(const id of state.seeds)seedHistory.add(id);
+    likedSeeds.clear();for(const id of state.likedSeeds)likedSeeds.add(id);
     ({refreshAt,moreAt,blockedUntil,view}=state);savedCategory=E.categoryName(config,state.category);like=state.like;
   }
-  function snapshot(){return E.cleanState({cache:Object.fromEntries(cache),recent:[...recent],topics:[...topicHistory],seeds:[...seedHistory],refreshAt,moreAt,blockedUntil,view,category:activeCategory,like},Date.now(),config.useHistory);}
-  const clearPrivate=()=>{restoreState({});displayed.clear();};
+  function snapshot(){return E.cleanState({cache:Object.fromEntries(cache),recent:[...recent],topics:[...topicHistory],seeds:[...seedHistory],likedSeeds:[...likedSeeds],refreshAt,moreAt,blockedUntil,view,category:activeCategory,like},Date.now(),config.useHistory);}
+  const clearPrivate=()=>{restoreState({});displayed.clear();savedAccount=null;loadProfile(null);};
+  // The background page normally answers in milliseconds. Never wait on it forever.
+  function within(promise,ms){let timer;return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Timed out')),ms);})]).finally(()=>clearTimeout(timer));}
+  const ask=message=>within(api.runtime.sendMessage(message),MESSAGE_MS);
   async function claim(owner,account,signal){
     try{
-      const res=await api.runtime.sendMessage({type:'claim',owner,account,useHistory:config.useHistory});
+      const res=await ask({type:'claim',owner,account,useHistory:config.useHistory});
       if(signal.aborted)return false;
       if(res?.ok){if(res.transient){restoreState(snapshot());return false;}
         // A cancelled request can have observed a server backoff before it was
         // able to save. Keep the local cooldown when reclaiming this session.
         const localBlocked=blockedUntil,localRefresh=refreshAt,localMore=moreAt;
-        restoreState(res.state);blockedUntil=Math.max(blockedUntil,localBlocked);refreshAt=Math.max(refreshAt,localRefresh);moreAt=Math.max(moreAt,localMore);return true;}
+        restoreState(res.state);savedAccount=account;loadProfile(res.profile);blockedUntil=Math.max(blockedUntil,localBlocked);refreshAt=Math.max(refreshAt,localRefresh);moreAt=Math.max(moreAt,localMore);return true;}
       if(res?.ok===false)return null;
     }catch{/* session storage unavailable; keep only this document's state */}
     if(!signal.aborted)restoreState(snapshot());return false;
   }
   async function persist(owner,account,signal){
     if(signal.aborted)return;
-    try{await api.runtime.sendMessage({type:'save',owner,account,useHistory:config.useHistory,state:snapshot()});}catch{/* degrade to in-tab memory */}
+    try{await ask({type:'save',owner,account,useHistory:config.useHistory,state:snapshot()});}catch{/* degrade to in-tab memory */}
   }
   function h(tag, props={}, ...children) {
     const el=document.createElement(tag);
@@ -119,7 +139,15 @@
           const url=new URL(path,'https://www.youtube.com');
           if(url.origin!=='https://www.youtube.com')throw new Error('Invalid origin');
           metrics.requests++;record.startedAt=clock()-metrics.started;record.outcome='network';
-          const res=await pageFetch(url.href,{credentials:'include',signal:aborter.signal,redirect:'error'});
+          const res=await pageFetch(url.href,{credentials:'include',signal:aborter.signal,redirect:'manual'});
+          // After many requests YouTube redirects searches and video pages instead of
+          // answering them. Treat that as a limit. Signed-out feeds also redirect.
+          if(res.type==='opaqueredirect'){
+            record.outcome='redirect';
+            if(source!=='similar'&&source!=='random')throw new Error('Page not available');
+            if(!signal.aborted)blockedUntil=Math.max(blockedUntil,Date.now()+60000);
+            throw new Error('YouTube limited requests');
+          }
           if(!res.ok){
             if((res.status===429||res.status===403)&&!signal.aborted)blockedUntil=Math.max(blockedUntil,Date.now()+60000);
             record.outcome='HTTP '+res.status;throw new Error(`HTTP ${res.status}`);
@@ -133,7 +161,7 @@
           if(record.startedAt!==null&&record.bodyEnd===null)record.bodyEnd=clock()-metrics.started;
           clearTimeout(timer);signal.removeEventListener('abort',abort);
         }
-      },signal).catch(err=>{if(!record.outcome.startsWith('HTTP '))record.outcome=signal.aborted?'cancelled':'error';throw err;});
+      },signal).catch(err=>{if(!record.outcome.startsWith('HTTP ')&&record.outcome!=='redirect')record.outcome=signal.aborted?'cancelled':'error';throw err;});
     });
   }
   const pageLanguage=()=>document.documentElement?.getAttribute('lang')||'en';
@@ -203,7 +231,7 @@
   function sources(s,signal,metrics,options,onProgress){
     const read=async(path,limit,source)=>{const data=await fetchInitialData(path,source,signal,metrics),t=clock();try{return collectVideos(data,limit);}finally{metrics.parseMs+=clock()-t;}};
     const readRelated=async id=>{const data=await fetchInitialData('/watch?v='+encodeURIComponent(id),'similar',signal,metrics),t=clock();try{return collectVideos(data.contents?.twoColumnWatchNextResults?.secondaryResults,80).filter(v=>v.id!==id);}finally{metrics.parseMs+=clock()-t;}};
-    return E.acquireSources(s,{cache:E.scopedCache(cache,s),recent,seedHistory,signal,metrics,read,readRelated,nextSearch:()=>T.planSearch(s,topicHistory),limited,onSource:(k,out,kind)=>{markSource(metrics,k,out,kind);onProgress?.(k,out,kind);}},options);
+    return E.acquireSources(s,{cache:E.scopedCache(cache,s),recent,seen:new Set(seen().keys()),seedHistory,likedSeeds,signal,metrics,read,readRelated,nextSearch:()=>T.planSearch(s,topicHistory),limited,onSource:(k,out,kind)=>{markSource(metrics,k,out,kind);onProgress?.(k,out,kind);}},options);
   }
   // Blocks are saved one at a time so quick clicks cannot overwrite each other.
   let blockQueue=Promise.resolve(),fillMode=null,openMenu=null,toastTimer=null;
@@ -224,7 +252,7 @@
     const box=activeBox;if(!box||needsInitialFill)return [];
     // Other operations fill reserved slots by index, so restart those instead.
     if(busy&&fillMode!=='more'){invalidate();fill(box,'settings');return [];}
-    const blocked=E.blockFilter(config),removed=[],kept=[];
+    const blocked=isBlocked(),removed=[],kept=[];
     visibleItems.forEach((item,index)=>{if(blocked(item))removed.push({item,index});else kept.push(item);});
     if(!removed.length)return [];
     const ids=new Set(removed.map(x=>x.item.id));
@@ -236,7 +264,7 @@
   }
   function restoreCards(removed){
     if(!activeBox||!removed?.length)return;
-    const blocked=E.blockFilter(config),items=[...visibleItems],shown=new Set(items.map(v=>v.id)),grid=activeBox.querySelector('.mf-grid');
+    const blocked=isBlocked(),items=[...visibleItems],shown=new Set(items.map(v=>v.id)),grid=activeBox.querySelector('.mf-grid');
     for(const {item,index} of removed){
       if(shown.has(item.id)||blocked(item))continue;
       const next=items[index];items.splice(index,0,item);
@@ -258,25 +286,79 @@
     el.classList.add('mf-show');toastTimer=setTimeout(hideToast,8000);
   }
   const shorten=value=>value.length>40?value.slice(0,39)+'…':value;
-  async function block(key,entry,message,limit){
+  function block(key,entry,message,limit){
     closeMenu();
     const same=key==='hiddenVideos'?x=>x.id===entry.id:x=>E.fold(x)===E.fold(entry);
+    return saveBlock(s=>s[key].some(same)?null:limit&&s[key].length>=limit?'full':{[key]:[...s[key],entry]},s=>({[key]:s[key].filter(x=>!same(x))}),message);
+  }
+  async function saveBlock(add,remove,message){
     try{
       let full=false;
-      const removed=await changeBlocks(s=>{
-        if(s[key].some(same))return null;
-        if(limit&&s[key].length>=limit){full=true;return null;}
-        return {[key]:[...s[key],entry]};
-      });
+      const removed=await changeBlocks(s=>{const change=add(s);full=change==='full';return full?null:change;});
       if(full){toast('Your block list is full. Remove an entry in the Mix Feed popup.');return;}
       if(!removed){toast('Already blocked.');return;}
       const shownFeed=feedId;
       toast(message,async()=>{
         hideToast();
-        try{await changeBlocks(s=>({[key]:s[key].filter(x=>!same(x))}));if(shownFeed===feedId)restoreCards(removed);}
+        try{await changeBlocks(remove);if(shownFeed===feedId)restoreCards(removed);}
         catch{toast('Could not undo. Try the Mix Feed popup.');}
       });
     }catch{toast('Could not save. Please try again.');}
+  }
+  /* Lasting feedback. The change shows at once and is undone if saving fails.
+   * Without a recognized account it lasts only until this page closes. */
+  async function feedback(change,undoChange,message){
+    closeMenu();
+    change={...change,at:Date.now()};
+    const before=prefs,account=savedAccount,hides=change.kind==='rate'&&change.value===-1||change.kind==='topic'&&change.value===0;
+    setPrefs(P.change(prefs,change));
+    const removed=hides?applyBlocks():[],shownFeed=feedId;
+    const send=async op=>{
+      if(!account)return;
+      if(account!==savedAccount)throw new Error('Account changed');
+      const res=await ask({type:'feedback',account,change:op});
+      if(!res?.ok)throw new Error('Not saved');
+      setPrefs(res.prefs);
+    };
+    try{await send(change);}
+    catch{if(account!==savedAccount)return;setPrefs(before);if(shownFeed===feedId)restoreCards(removed);toast('Could not save. Please try again.');return;}
+    toast(message+(account?'':' Not saved: YouTube account not recognized.'),async()=>{
+      hideToast();
+      if(account!==savedAccount)return;
+      const after=prefs,undo={...undoChange,at:undoChange.at??Date.now()};setPrefs(P.change(prefs,undo));
+      try{await send(undo);if(shownFeed===feedId)restoreCards(removed);}
+      catch{if(account!==savedAccount)return;setPrefs(after);if(hides)applyBlocks();toast('Could not undo. Try the Mix Feed popup.');}
+    });
+  }
+  const about=v=>({id:v.id,title:v.title,channel:v.channel,channelId:v.channelId,topic:v.topic});
+  function rate(v,value){
+    const old=P.ratingOf(prefs,v.id),item=about(v);
+    return feedback({kind:'rate',value:old?.value===value?null:value,item},{kind:'rate',value:old?.value??null,item:old||item,at:old?.at},
+      old?.value===value?'Like removed.':value>0?'Liked. Similar videos will appear more often.':'You will see less like this.');
+  }
+  function favourite(v){
+    const was=P.isFavourite(prefs,v),item=about(v);
+    return feedback({kind:'favourite',value:!was,item},{kind:'favourite',value:was,item},was?shorten(v.channel)+' is no longer a favourite.':shorten(v.channel)+' is now a favourite.');
+  }
+  function neverTopic(v){
+    const old=P.topicSetting(prefs,v.topic);
+    return feedback({kind:'topic',value:0,topic:v.topic},{kind:'topic',value:old?.value??null,topic:v.topic,at:old?.at},'No more '+P.topicLabel(v.topic)+' searches.');
+  }
+  // Blocks by name and, when YouTube gives one, by channel ID.
+  function blockChannel(v){
+    closeMenu();
+    const id=E.channelId(v.channelId),same=x=>E.fold(x)===E.fold(v.channel);let addedName=false;
+    return saveBlock(s=>{
+      if(E.blockFilter({blockedChannels:s.blockedChannels,blockedChannelIds:s.blockedChannelIds})(v))return null;
+      addedName=!s.blockedChannels.some(same);
+      if(addedName&&s.blockedChannels.length>=E.MAX_CHANNELS)return 'full';
+      return {blockedChannels:addedName?[...s.blockedChannels,v.channel]:s.blockedChannels,...(id?{blockedChannelIds:[...s.blockedChannelIds,{id,name:v.channel}]}:{})};
+    },s=>({blockedChannels:addedName?s.blockedChannels.filter(x=>!same(x)):s.blockedChannels,...(id?{blockedChannelIds:s.blockedChannelIds.filter(x=>x.id!==id)}:{})}),`Blocking ${shorten(v.channel)}`);
+  }
+  function why(v){
+    const source=v.src==='subs'?'It is from a channel you subscribe to.':v.why?(/[.”]$/.test(v.why)?v.why:v.why+'.'):E.likeSeed(activeCategory)?'You opened a “More like this” feed.':'It is related to a video Mix Feed started from.';
+    const fresh=Number.isFinite(v.age)&&v.age<=7?['It was uploaded this week.']:[];
+    return [source,...taste.reasons(v),...fresh];
   }
   function moreLike(v){
     const box=activeBox;closeMenu();if(!box)return;
@@ -288,10 +370,18 @@
     const wasOpen=openMenu?.button===button;closeMenu();if(wasOpen)return;
     const input=h('input',{class:'mf-word',type:'text',maxlength:'60',placeholder:'Word or phrase','aria-label':'Word or phrase to block in titles'});
     const submit=e=>{e?.preventDefault?.();const word=input.value.trim();if(word)block('blockedWords',word,`Blocking titles with “${shorten(word)}”`,E.MAX_WORDS);else input.focus();};
+    const option=(name,label,action,pressed)=>h('button',{type:'button','data-block':name,...(pressed===undefined?{}:{'aria-pressed':String(pressed)}),onclick:action},label);
+    const liked=P.ratingOf(prefs,v.id)?.value===1,topic=P.realTopic(v.topic);
+    const reasons=h('div',{class:'mf-reasons',role:'status'});
     const menu=h('div',{class:'mf-menu',role:'group','aria-label':'Video options'},
-      h('button',{type:'button','data-block':'like',onclick:()=>moreLike(v)},'More like this'),
+      option('liked',liked?'✓ Liked':'I like this',()=>rate(v,1),liked),
+      option('like','More like this',()=>moreLike(v)),
+      option('less','Less like this',()=>rate(v,-1)),
+      v.channel?option('favourite',(P.isFavourite(prefs,v)?'✓ Favourite: ':'Favourite ')+shorten(v.channel),()=>favourite(v),P.isFavourite(prefs,v)):null,
+      topic?option('topic','Not interested in '+P.topicLabel(topic),()=>neverTopic(v)):null,
       h('button',{type:'button','data-block':'video',onclick:()=>block('hiddenVideos',{id:v.id,title:v.title},'Video hidden')},'Hide this video'),
-      v.channel?h('button',{type:'button','data-block':'channel',onclick:()=>block('blockedChannels',v.channel,`Blocking ${shorten(v.channel)}`,E.MAX_CHANNELS)},'Never show '+shorten(v.channel)):null,
+      v.channel?h('button',{type:'button','data-block':'channel',onclick:()=>blockChannel(v)},'Never show '+shorten(v.channel)):null,
+      option('why','Why this video?',()=>reasons.replaceChildren(...why(v).map(text=>h('p',{},text)))),reasons,
       h('form',{onsubmit:submit},input,h('button',{type:'submit','data-block':'word'},'Block')));
     // Keep typing away from YouTube's keyboard shortcuts.
     for(const name of ['keydown','keypress','keyup'])menu.addEventListener(name,e=>{e.stopPropagation();if(name==='keydown'&&e.key==='Escape')closeMenu(true);});
@@ -304,7 +394,7 @@
   const LABELS = { subs: 'Subscribed', similar: 'Similar', random: 'Discovery' };
 
   function card(v, index=Infinity) {
-    const more=h('button',{class:'mf-more',type:'button','aria-label':'Options for '+v.title,title:'More like this or hide','aria-expanded':'false',onclick:()=>toggleMenu(v,more,holder)},'⋮');
+    const more=h('button',{class:'mf-more',type:'button','aria-label':'Options for '+v.title,title:'Give feedback or hide','aria-expanded':'false',onclick:()=>toggleMenu(v,more,holder)},'⋮');
     const holder=h('div',{class:'mf-actions'},more);
     return h('div', { class: 'mf-card', 'data-video-id':v.id },
       h('a', { class: 'mf-video', href: `/watch?v=${encodeURIComponent(v.id)}` },
@@ -348,16 +438,16 @@
   function stopPrefetch(){prefetchJob?.controller.abort();prefetchJob=null;}
   function prefetchMore(){
     const box=activeBox,s=effective(),now=Date.now();
-    if(!box||busy||prefetchJob||revalidationJob||!view||view.id===prefetchedView||displayed.size>=E.MAX_VIEW||document.hidden||now<blockedUntil||now-moreAt<MORE_FETCH_MS)return;
+    if(!box||busy||prefetchJob||revalidationJob||!view||view.id===prefetchedView||displayed.size>=E.MAX_VIEW||document.hidden||now<blockedUntil||now-moreAt<PREPARE_GAP_MS)return;
     if(s.useHistory&&!E.cacheFresh(cache.get('history')))return;
     const targets=['similar','random'].filter(k=>E.weights(s)[k]>0);if(!targets.length)return;
     prefetchedView=view.id;
-    if(mix(cachedSources(s,!s.useHistory),s,displayed,new Set(recent.keys()),Math.random,{allowRecent:false,previous:visibleItems}).items.length>=s.total)return;
+    if(mix(cachedSources(s,!s.useHistory),s,displayed,seen(),Math.random,{allowRecent:false,previous:visibleItems}).items.length>=s.total)return;
     const job={controller:new AbortController()},signal=job.controller.signal,held=lease,hint=accountSignal,metrics=newMetrics('prefetch');
     const valid=()=>!signal.aborted&&box===activeBox&&hint===accountHint();
     prefetchJob=job;moreAt=now;
     job.done=(async()=>{
-      try{await sources(s,signal,metrics,{extend:true,targets,excluded:displayed});}catch{/* Load more reports any lasting problem */}
+      try{job.failed=(await sources(s,signal,metrics,{extend:true,targets,excluded:displayed})).warnings;}catch{/* Load more reports any lasting problem */}
       finally{
         if(held&&valid())await persist(held.owner,held.account,signal);
         console.debug('[Mix Feed performance]',report(metrics,clock()-metrics.started,signal.aborted));
@@ -368,7 +458,7 @@
   const nearEnd=()=>activeBox?.querySelector('.mf-footer')?.getBoundingClientRect().top<window.innerHeight*3;
   function stopRevalidation(){revalidationJob?.controller.abort();revalidationJob=null;}
   function clearAccountWait(){clearTimeout(unknownTimer);unknownTimer=null;unknownSince=null;}
-  function invalidate(){closeMenu();stopPrefetch();stopRevalidation();clearAccountWait();mountNotice=null;mountTiming=null;generation++;controller?.abort();controller=null;busy=false;lease=null;clearTimeout(positionTimer);positionTimer=null;restoring=false;}
+  function invalidate(){closeMenu();stopPrefetch();stopRevalidation();clearAccountWait();mountNotice=null;mountTiming=null;generation++;controller?.abort();controller=null;busy=false;if(activeBox)release(activeBox);lease=null;clearTimeout(positionTimer);positionTimer=null;restoring=false;}
   function capturePosition(){
     const anchor=[...(activeBox?.querySelectorAll('.mf-card')||[])].find(el=>el.getBoundingClientRect().bottom>64);
     return E.cleanPosition({anchor:anchor?.dataset.videoId,offset:anchor?.getBoundingClientRect().top,y:window.scrollY});
@@ -435,6 +525,9 @@
     const now=Date.now(); for(const v of items){recent.delete(v.id);recent.set(v.id,now);}
     for(const [id,t] of recent)if(now-t>=E.RECENT_TTL)recent.delete(id);
     while(recent.size>500)recent.delete(recent.keys().next().value);
+    if(!config.memoryDays||!items.length)return;
+    const ids=items.map(v=>v.id);memory=P.addShown(memory,ids);
+    if(savedAccount)api.runtime.sendMessage({type:'shown',account:savedAccount,ids}).catch(()=>{});
   }
   function syncCategories(box){
     const bar=box.querySelector('.mf-categories');if(!bar)return;
@@ -455,19 +548,39 @@
     view=null;visibleItems=[];displayed.clear();box.querySelector('.mf-grid').replaceChildren();restoreOriginal();
     fill(box,'category');
   }
-  function controls(box,disabled){for(const b of box.querySelectorAll('button[data-mixfeed-action]'))b.disabled=disabled;}
+  function controls(box,disabled){
+    for(const b of box.querySelectorAll('button[data-mixfeed-action]')){
+      b.disabled=disabled;
+      if(b.getAttribute('data-mixfeed-action')==='more')b.replaceChildren(document.createTextNode(disabled&&fillMode==='more'?'Loading…':'Load more'));
+    }
+  }
+  // Every way an operation can end passes through here.
+  function release(box){box.setAttribute('aria-busy','false');controls(box,false);}
+  const footNote=(box,message)=>{const el=box.querySelector('.mf-more-status');if(el)el.textContent=message;};
+  const limitNote=()=>{const seconds=Math.max(1,Math.ceil((blockedUntil-Date.now())/1000));return `YouTube is limiting requests. Try again in ${seconds} second${seconds===1?'':'s'}.`;};
+  function press(box,mode){
+    if(busy)return;
+    fill(box,mode).catch(()=>{
+      // Nothing should reach this point, but a failure must not disable the feed.
+      if(box!==activeBox)return;
+      invalidate();box.querySelector('.mf-status').textContent='Something went wrong. Please try again.';footNote(box,'Something went wrong. Please try again.');
+    });
+  }
   async function fill(box, mode='initial') {
     if(busy||!config.enabled||box!==activeBox||location.pathname!=='/'||accountChanged())return;
     const grid=box.querySelector('.mf-grid'), status=box.querySelector('.mf-status');
     const append=mode==='more', force=mode==='refresh';
+    // The button is at the end of the feed, far from the status line at the top.
+    const tell=message=>{status.textContent=message;if(append)footNote(box,message);};
     const metrics=newMetrics(mode),started=metrics.started;let foregroundEnd=null,slots=null,painted=false,requestRevalidation=false,subsSettled=false,pendingRandom=null;
     const first=()=>{if(painted&&box.isConnected&&metrics.firstCardsMs===null&&grid.querySelector('.mf-card'))metrics.firstCardsMs=clock()-started;};
     const paint=fn=>{const t=clock();fn();painted=true;metrics.renderMs+=clock()-t;first();};
     const finishForeground=()=>{if(foregroundEnd===null)foregroundEnd=clock()-started;};
     const complete=()=>{first();metrics.completeFeedMs??=metrics.firstCardsMs??clock()-started;finishForeground();};
-    const ready=append?prefetchJob?.done:null;if(!append)stopPrefetch();
+    const ready=append?prefetchJob:null;if(!append)stopPrefetch();
     stopRevalidation();savePosition();lease=null;
     const token=++generation, c=new AbortController(),owner=crypto.randomUUID();controller=c;busy=true;fillMode=mode;if(!append){closeMenu();feedId++;}controls(box,true);
+    footNote(box,'');
     status.textContent=append?'Loading more videos…':force?'Refreshing your mix…':'Loading your mix…';box.setAttribute('aria-busy','true');skeleton(grid,config.total);
     let s=effective(), pool=E.scopedCache(cache,s);const hint=accountSignal, current=()=>token===generation&&!c.signal.aborted&&box===activeBox&&location.pathname==='/'&&hint===accountHint();
     mountTiming=()=>{if(current()){metrics.mountMs??=round(clock()-started);first();}};
@@ -480,7 +593,7 @@
       mountTiming?.();return true;
     };
     const paintSource=(k,out)=>{
-      const items=E.progressivePick(out,s,k,slots,new Set([...recent].filter(([,t])=>Date.now()-t<E.RECENT_TTL).map(([id])=>id)));
+      const items=E.progressivePick(out,s,k,slots,seen());
       if(!items.length)return;
       paint(()=>paintSlots(grid,slots,items));
       status.textContent=feedStatus(slotItems(slots))+' · Loading more sources…';
@@ -517,16 +630,17 @@
     const persistState=()=>claimed&&current()?persist(owner,account,c.signal):Promise.resolve();
     try{
       // Finish before claiming: the claim reloads the saved pools.
-      if(ready){await ready;if(!current())return;}
+      if(ready){await within(ready.done,MORE_WAIT_MS).catch(()=>{ready.failed=['random unavailable'];if(current())stopPrefetch();});if(!current())return;}
       const hashing=clock();account=await accountKey(hint);metrics.accountKeyMs=round(clock()-hashing);if(!current())return;
-      const chosenLike=like,claiming=clock();claimed=await claim(owner,account,c.signal);metrics.claimMs=round(clock()-claiming);if(!current()||claimed===null)return;
+      const chosenLike=like,claiming=clock();claimed=await claim(owner,account,c.signal);metrics.claimMs=round(clock()-claiming);if(!current())return;
+      if(claimed===null){tell('Mix Feed settings changed. Please try again.');return;}
       lease=claimed?{owner,account}:null;
       // Claiming loads the saved session, which may hold an older choice.
       if(mode!=='initial'||!claimed)like=chosenLike;
       if(mode==='initial'&&claimed)activeCategory=savedCategory;
       activeCategory=E.categoryName(config,activeCategory);s=effective();pool=E.scopedCache(cache,s);syncCategories(box);
       // Blocks may have changed since this view was saved.
-      if(view){const blocked=E.blockFilter(s),items=view.items.filter(v=>!blocked(v));view=items.length?{...view,items}:null;}
+      if(view){const blocked=isBlocked(),items=view.items.filter(v=>!blocked(v));view=items.length?{...view,items}:null;}
       if(mode==='category'){
         view=null;await persistState();if(!current())return;
       }
@@ -535,15 +649,15 @@
         restorePosition(box,view.position,token);
         revalidate();return;
       }
-      if(append&&displayed.size>=E.MAX_VIEW){status.textContent='Feed limit reached. Shuffle or Refresh to start a new mix.';return;}
+      if(append&&displayed.size>=E.MAX_VIEW){tell(`That is ${E.MAX_VIEW} videos. Shuffle or Refresh to start a new mix.`);return;}
       if(mode==='settings'&&!E.viewMatches(view,s)){view=null;grid.replaceChildren();displayed.clear();visibleItems=[];restoreOriginal();skeleton(grid,s.total);await persistState();}
 
-      if(force&&Date.now()<blockedUntil){status.textContent='YouTube limited requests. Try again later.';return;}
+      if(force&&Date.now()<blockedUntil){tell(limitNote());return;}
       if(force&&Date.now()-refreshAt<REFRESH_MS){const seconds=Math.ceil((REFRESH_MS-(Date.now()-refreshAt))/1000);status.textContent=`Refresh available in ${seconds} second${seconds===1?'':'s'}. Shuffle is available now.`;return;}
       if(force){for(const k of neededSources(s))pool.delete(k);if(activeCategory==='All')seedHistory.clear();refreshAt=Date.now();await persistState();}
       if(!s.subsPct&&!s.similarPct&&!s.randomPct){view=null;grid.replaceChildren();displayed.clear();visibleItems=[];status.textContent='Enable at least one source in Mix Feed settings.';restoreOriginal();await persistState();return;}
       if((mode==='initial'||mode==='category')&&stale()&&!s.useHistory){
-        const saved=mix(cachedSources(s,true),s,new Set(),new Set(recent.keys()));
+        const saved=mix(cachedSources(s,true),s,new Set(),seen());
         if(saved.items.length===s.total){
           const pools=cachedSources(s,true);for(const k of neededSources(s))if(E.cacheUsable(pool.get(k),k,s.useHistory)){metrics.cacheHits++;markSource(metrics,k,pools,E.cacheFresh(pool.get(k))?'cache':'stale');}
           remember(saved.items);view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items:saved.items,position:{y:0}});
@@ -559,19 +673,32 @@
       }
       const {out,warnings}=await sources(s,c.signal,metrics,{cachedOnly:mode==='shuffle'||(append&&!historyExpired),allowStale:(mode==='shuffle'||append)&&!s.useHistory,historyOnly:append&&historyExpired,excluded:append?displayed:new Set()},progress);
       if(!current())return;
-      if(s.useHistory&&!E.cacheFresh(cache.get('history'))){status.textContent='Could not refresh watch history. Try Refresh or disable history in settings.';await persistState();return;}
-      const excluded=append?displayed:new Set(), recentIds=new Set(recent.keys()), previous=append?[...visibleItems]:[];
+      if(s.useHistory&&!E.cacheFresh(cache.get('history'))){tell('Could not refresh watch history. Try Refresh or disable history in settings.');await persistState();return;}
+      const excluded=append?displayed:new Set(), recentIds=seen(), previous=append?[...visibleItems]:[];
       let result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false,previous,locked:slots?slotItems(slots):[]});
       // Load more uses unused cached candidates first. Fetch at most two new
-      // related pages and two discovery searches if the pool is too small.
-      if(append&&result.items.length<s.total&&Date.now()>=blockedUntil&&Date.now()-moreAt>=MORE_FETCH_MS){
+      // related pages and two discovery searches if the pool is too small. Clicks
+      // cannot overlap, and a limit from YouTube still applies.
+      // If the requests this click waited for just failed, report that instead of
+      // repeating them. Another click tries again.
+      if(append&&ready?.failed?.length)warnings.push(...ready.failed);
+      else if(append&&result.items.length<s.total&&Date.now()>=blockedUntil){
         const targets=['similar','random'].filter(k=>E.weights(s)[k]>0&&result.counts[k]<result.target[k]);
         // If a pool was already exhausted by earlier batches, any enabled
         // expandable source can help fill a shortage in another source.
         if(!targets.length)targets.push(...['similar','random'].filter(k=>E.weights(s)[k]>0));
         if(targets.length){
           moreAt=Date.now();await persistState();
-          const extra=await sources(s,c.signal,metrics,{extend:true,targets,excluded});if(!current())return;
+          let extra;
+          const stop=new AbortController(),abort=()=>stop.abort();c.signal.addEventListener('abort',abort,{once:true});
+          try{extra=await within(sources(s,stop.signal,metrics,{extend:true,targets,excluded}),Math.max(4000,MORE_WAIT_MS-(clock()-started)));}
+          catch(err){
+            // Some pages may have arrived before the limit or the deadline. Use them.
+            const late=err?.message==='Timed out';
+            if(!current()||!late&&!limited(err))throw err;
+            abort();extra={out:cachedSources(s,!s.useHistory),warnings:late?targets.map(k=>k+' unavailable'):[]};
+          }finally{c.signal.removeEventListener('abort',abort);}
+          if(!current())return;
           Object.assign(out,extra.out);warnings.push(...extra.warnings);
           result=mix(out,s,excluded,recentIds,Math.random,{allowRecent:false,previous});
         }
@@ -581,17 +708,20 @@
       if(result.items.length<s.total)result=mix(out,s,excluded,recentIds,Math.random,{previous,locked:slots?slotItems(slots):[]});
       if(!current())return;
       // A block added while this batch was loading must also apply to it.
-      if(append){const blocked=E.blockFilter(config);result.items=result.items.filter(v=>!blocked(v));}
+      if(append){const blocked=isBlocked();result.items=result.items.filter(v=>!blocked(v));}
       if(!result.items.length){
         if(!append&&!grid.querySelector('.mf-card')){grid.replaceChildren();displayed.clear();restoreOriginal();}
-        status.textContent=append?'No more unique videos available. Try Refresh or Load more again in a few seconds.':'No videos available. Try Refresh or change your sources.';
-        if(warnings.length)status.textContent+=' ('+warnings.join('; ')+')';await persistState();if(mode==='shuffle'&&!s.useHistory)revalidate();return;
+        const unreachable=append&&warnings.some(w=>/^(similar|random) unavailable$/.test(w));
+        if(Date.now()<blockedUntil)tell(limitNote());
+        else if(append)tell(unreachable?'YouTube did not respond. Please try again.':'No new videos found. Try Refresh or another topic.');
+        else tell('No videos available. Try Refresh or change your sources.'+(warnings.length?' ('+warnings.join('; ')+')':''));
+        await persistState();if(mode==='shuffle'&&!s.useHistory)revalidate();return;
       }
       if(!await mounted())return;
       const before=append?visibleItems:[];
       if(slots){paint(()=>{paintSlots(grid,slots,result.items,true);clearSkeleton(grid);});metrics.completeFeedMs=clock()-started;result.items=slotItems(slots);}
       const added=result.items.slice(0,E.MAX_VIEW-before.length);
-      if(!added.length){status.textContent='Feed limit reached. Shuffle or Refresh to start a new mix.';return;}
+      if(!added.length){tell(`That is ${E.MAX_VIEW} videos. Shuffle or Refresh to start a new mix.`);return;}
       remember(added);
       const position=capturePosition();
       view=E.cleanView({id:crypto.randomUUID(),key:E.viewKey(s),time:Date.now(),items:[...before,...added],position});
@@ -602,6 +732,7 @@
       else if(append&&before.length){clearSkeleton(grid);grid.append(...added.map(v=>card(v)));added.forEach(v=>displayed.add(v.id));visibleItems=[...view.items];}
       else renderView(grid,view.items);});
       complete();status.textContent=feedStatus(view.items)+(warnings.length?' · '+warnings.join('; '):'');
+      if(append)footNote(box,Date.now()<blockedUntil?limitNote():`${added.length} video${added.length===1?'':'s'} added.`);
       applyOriginal(box);savePosition();
       if(mode==='shuffle'&&!s.useHistory)revalidate();
     }catch(err){
@@ -613,12 +744,14 @@
       const rateLimited=limited(err);
       await persistState();
       if(!current())return;
-      status.textContent=rateLimited?'YouTube limited requests. Try again later.':'Could not load the mix. Try Refresh.';
+      tell(rateLimited?limitNote():append?'Could not load more videos. Please try again.':'Could not load the mix. Try Refresh.');
       if(!grid.querySelector('.mf-card'))restoreOriginal();
     }finally{
+      // Restore the controls first, so nothing below can leave them disabled.
+      if(token===generation){busy=false;controller=null;mountTiming=null;release(box);clearSkeleton(grid);}
       // Local aggregate diagnostics only; never log URLs, video IDs or account hints.
       console.debug('[Mix Feed performance]',{...report(metrics,foregroundEnd??clock()-started,c.signal.aborted),operationMs:round(clock()-started)});
-      if(token===generation){mountTiming=null;clearSkeleton(grid);busy=false;controller=null;box.setAttribute('aria-busy','false');controls(box,false);if(hint!==accountHint())void resetAccount();else {if(!restoring)savePosition();if(requestRevalidation)startRevalidation();}}}
+      if(token===generation){if(hint!==accountHint())void resetAccount();else {if(!restoring)savePosition();if(requestRevalidation)startRevalidation();}}}
   }
   function mount(){
     if(navigating||location.pathname!=='/'||!config.enabled){teardown();return;}
@@ -628,18 +761,20 @@
       // Mount the controls as soon as the homepage is ready, independently
       // of the account check. No candidate data is exposed before claiming.
       if(accountSignal===unknownAccount&&!grid?.parentElement)return;
-      const button=(label,mode)=>h('button',{class:'mf-btn',type:'button','data-mixfeed-action':mode,onclick:()=>fill(box,mode)},label);
+      const button=(label,mode)=>h('button',{class:'mf-btn',type:'button','data-mixfeed-action':mode,onclick:()=>press(box,mode)},label);
       const box=h('section',{id:'mixfeed','aria-label':'Mix Feed','aria-busy':'true'},
         h('div',{class:'mf-toolbar'},h('div',{class:'mf-head'},h('h2',{},'Mix Feed'),button('Shuffle','shuffle'),button('Refresh','refresh'),h('button',{class:'mf-btn',type:'button',onclick:()=>saveSettings({enabled:false})},'Turn off')),
         h('div',{class:'mf-categories',role:'group','aria-label':'Discovery categories'})),
         h('div',{class:'mf-status',role:'status','aria-live':'polite'},'Checking YouTube session…'),h('div',{class:'mf-grid'}),
-        h('div',{class:'mf-footer',onpointerenter:prefetchMore},button('Load more','more')),h('div',{class:'mf-toast',role:'status','aria-live':'polite'}));
+        h('div',{class:'mf-footer',onpointerenter:prefetchMore},button('Load more','more'),h('div',{class:'mf-more-status',role:'status','aria-live':'polite'})),h('div',{class:'mf-toast',role:'status','aria-live':'polite'}));
       activeBox=box;syncCategories(box);needsInitialFill=true;controls(box,true);skeleton(box.querySelector('.mf-grid'),config.total);
       box.addEventListener('click',e=>{if(e.target.closest('.mf-card a'))savePosition();},true);
       // Left and middle clicks both open the video.
       const opened=e=>{
         const id=e.button<2&&config.skipOpened&&e.target.closest('.mf-video')?.parentElement?.dataset.videoId;
-        if(id)api.runtime.sendMessage({type:'opened',id}).catch(()=>{});
+        if(!id)return;
+        memory=P.addOpened(memory,id);
+        if(savedAccount)api.runtime.sendMessage({type:'opened',account:savedAccount,id}).catch(()=>{});
       };
       box.addEventListener('click',opened,true);box.addEventListener('auxclick',opened,true);
     }
@@ -690,17 +825,23 @@
   window.addEventListener('pageshow',event=>{if(event.persisted){navigating=false;startObserver();scheduleMount();}});
   api.storage.onChanged.addListener(async(changes,area)=>{
     if(area!=='local')return;
+    // Preferences edited in the popup or another tab. The feed stays as it is,
+    // apart from cards that are no longer wanted.
+    const own=profileId&&changes['mixfeed:prefs:'+profileId];
+    if(own&&JSON.stringify(P.cleanPrefs(own.newValue))!==JSON.stringify(prefs)){setPrefs(own.newValue);applyBlocks();}
+    if(profileId&&changes['mixfeed:memory:'+profileId])memory=P.cleanMemory(changes['mixfeed:memory:'+profileId].newValue);
+    if(Object.keys(changes).every(k=>k.startsWith('mixfeed:')||k==='schemaVersion'))return;
     const token=++storageGeneration;
     try{
       const next=await getSettings();if(token!==storageGeneration)return;
       const privacyChanged=next.enabled!==config.enabled||next.useHistory!==config.useHistory;
-      const blocksChanged=JSON.stringify(E.BLOCK_KEYS.map(k=>next[k]))!==JSON.stringify(E.BLOCK_KEYS.map(k=>config[k]));
+      const blockKeys=[...E.BLOCK_KEYS,'blockedChannelIds'],blocksChanged=JSON.stringify(blockKeys.map(k=>next[k]))!==JSON.stringify(blockKeys.map(k=>config[k]));
       if(privacyChanged){stopObserver();teardown();clearPrivate();}
       config=next;activeCategory=E.categoryName(config,activeCategory);if(activeBox)syncCategories(activeBox);
       if(!config.enabled){activeCategory='All';stopObserver();teardown();return;}
       startObserver();
       if(activeBox&&!needsInitialFill){
-        if(Object.keys(changes).every(k=>['hideOriginal','hideOffered','openedVideos'].includes(k)||E.BLOCK_KEYS.includes(k))){applyOriginal(activeBox);if(blocksChanged)applyBlocks();}
+        if(Object.keys(changes).every(k=>['hideOriginal','hideOffered','openedVideos','memoryDays'].includes(k)||k.startsWith('mixfeed:')||k==='schemaVersion'||blockKeys.includes(k))){applyOriginal(activeBox);if(blocksChanged)applyBlocks();}
         else{invalidate();fill(activeBox,'settings');}
       }else scheduleMount();
     }catch{stopObserver();teardown();}

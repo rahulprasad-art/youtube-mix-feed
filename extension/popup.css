@@ -4,3 +4,5 @@ body{width:320px;margin:0;padding:16px;box-sizing:border-box;background:Canvas;c
 
 .discovery-options h2{font-size:14px;margin:14px 0 4px}.length-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}.length-row label{margin:0!important}select{padding:6px;border:1px solid var(--line);border-radius:6px;background:Canvas;color:CanvasText}
 .block-list{max-height:150px;overflow-y:auto;font-size:13px}.block-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 0}.block-row span{min-width:0;overflow-wrap:anywhere}.block-row button{padding:1px 6px;font-size:16px}.block-list .empty{margin:2px 0}
+
+#preferences .block-row span{flex:1}#preferences .block-row select{padding:2px 4px;font-size:12px}#profileList .custom-row{margin:0 0 10px}#profileList p{margin-bottom:4px}#resetPrefs,#clearShown{margin-top:10px}

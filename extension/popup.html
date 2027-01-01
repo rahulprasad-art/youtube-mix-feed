@@ -12,8 +12,22 @@
 <label class="toggle"><input id="useHistory" type="checkbox"> Use recent YouTube watch history</label>
 <label class="toggle"><input id="hideOriginal" type="checkbox"> Hide original feed when mix loads</label>
 </fieldset>
+<details class="discovery-options" id="preferences"><summary>Your preferences</summary>
+<p id="profileNote" role="status">Loading…</p>
+<div id="profile" hidden>
+<p>Rate videos with their ⋮ button. Everything Mix Feed learned comes from the entries below; removing one removes its effect. Opening a video is never counted as liking it.</p>
+<h2>Topics</h2><div id="topicPrefs" class="block-list"></div>
+<h2>Favourite channels</h2><div id="favouriteList" class="block-list"></div>
+<h2>Liked videos</h2><div id="likedList" class="block-list"></div>
+<h2>Less like this</h2><div id="dislikedList" class="block-list"></div>
+<button id="resetPrefs" type="button">Reset learned preferences</button>
+</div>
+<div class="length-row"><label for="memoryDays">Avoid repeating recommendations for</label><select id="memoryDays"><option value="0">Off</option><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option></select></div>
+<button id="clearShown" type="button"></button>
+<div id="otherProfiles" hidden><h2>Other saved accounts</h2><p>Accounts are told apart by profile picture, so a new picture looks like a new account. Nothing is combined unless you choose to.</p><div id="profileList"></div></div>
+</details>
 <details class="discovery-options"><summary>Filters and blocked</summary>
-<p>Use the ⋮ button on a video to find more like it, or to hide it, its channel or a word. Lists are saved only in Firefox.</p>
+<p>Use the ⋮ button on a video to find more like it, or to hide it, its channel or a word. These lists are saved only in Firefox and apply to every account.</p>
 <div class="length-row"><label for="minMinutes">At least</label><select id="minMinutes"><option value="0">Any length</option><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select></div>
 <div class="length-row"><label for="maxMinutes">At most</label><select id="maxMinutes"><option value="0">Any length</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option></select></div>
 <p>Setting a length also hides livestreams.</p>
@@ -33,6 +47,6 @@
 <p>Up to 8 custom categories. Search terms are sent to YouTube; avoid sensitive personal information.</p>
 <label for="surprisePct">Unexpected discovery searches <output id="surpriseValue"></output></label>
 <div class="range"><input id="surprisePct" type="range" min="0" max="100" step="5"></div>
-<p>Approximate chance of a broad search rather than a selected topic, not a guaranteed percentage of videos.</p>
+<p>How often to look beyond the topics you selected or liked. About half of these searches stay close to them. This is not a guaranteed percentage of videos.</p>
 </details><button type="button" id="reset">Reset feed settings</button><p id="status" role="status"></p>
-<script src="topics.js"></script><script src="ranking.js"></script><script src="engine.js"></script><script src="popup.js"></script></body></html>
+<script src="topics.js"></script><script src="ranking.js"></script><script src="preferences.js"></script><script src="engine.js"></script><script src="popup.js"></script><script src="popup-preferences.js"></script></body></html>
