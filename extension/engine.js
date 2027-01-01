@@ -1,6 +1,8 @@
 /* Pure feed selection helpers; shared by content script and tests. */
 (() => {
   'use strict';
+  const node=typeof module!=='undefined'&&module.exports;
+  const T=node?require('./topics.js'):globalThis.MixFeedTopics, R=node?require('./ranking.js'):globalThis.MixFeedRanking;
   const DEFAULTS = Object.freeze({enabled:false, total:24, subsPct:40, similarPct:35, randomPct:25, hideOriginal:false, useHistory:false, interests:[], customCategories:[], surprisePct:20, hiddenVideos:[], blockedChannels:[], blockedWords:[], minMinutes:0, maxMinutes:0, skipOpened:true, openedVideos:[], hideOffered:false});
   const KEYS = ['subs','similar','random'];
   const clamp = (v, min, max, fallback) => Number.isFinite(Number(v)) ? Math.min(max, Math.max(min, Math.round(Number(v)))) : fallback;
@@ -74,21 +76,7 @@
       return length===null||length>=min&&(!max||length<=max);
     };
   }
-  const CATEGORY_TOPICS = Object.freeze({
-    Music:['indie pop official music video','alternative rock official music video','hip hop official audio','soul music official audio','electronic music official audio','acoustic song official music video','jazz song official audio','R&B official music video','world music official music video','independent artist lyric video','classical music official audio','folk song official music video','live acoustic song official video','pop official lyric video'],
-    Gaming:['indie game review','RPG games','retro gaming','game design','gaming documentary','strategy games','speedrun','game development','hidden game gems','cozy games'],
-    Technology:['open source software','computer hardware','robotics','software engineering','electronics repair','artificial intelligence','cybersecurity','mechanical keyboards','engineering','computer science'],
-    Science:['astronomy','physics explained','marine biology','geology','science experiment','space exploration','chemistry','scientific discoveries','ecology','mathematics'],
-    Movies:['film analysis','cinematography','film editing','movie retrospective','short film','animation filmmaking','behind the scenes cinema','independent cinema'],
-    Sports:['sports analysis','athlete interview','sports documentary','football tactics','basketball analysis','tennis technique','cycling racing','Olympic sports'],
-    Travel:['travel documentary','train journey','mountain hiking','local culture travel','hidden destinations','street food travel','urban exploration','national parks'],
-    History:['ancient civilizations','archaeology documentary','history mystery','medieval history','history of science','historical architecture','world history','historical artifacts'],
-    Fitness:['strength training','exercise science','mobility training','bodyweight workout','running technique','fitness documentary','resistance training','sports nutrition'],
-    Cooking:['home cooking','baking bread','street food','regional cuisine','cooking technique','vegetarian recipes','food science','traditional recipes'],
-    Art:['pottery','street photography','calligraphy','watercolor painting','origami','illustration','art history','sculpture'],
-    Finance:['economics explained','financial literacy','economic history','personal budgeting','business documentary','behavioral economics'],
-  });
-  const BUILTIN_CATEGORIES=Object.freeze(Object.keys(CATEGORY_TOPICS));
+  const BUILTIN_CATEGORIES=T.CATEGORIES;
   const MAX_CUSTOM=8;
   const cleanLabel=v=>typeof v==='string'?v.trim().replace(/\s+/g,' '):'';
   function customCategories(raw){
@@ -115,30 +103,8 @@
   // video. Everything else keeps its original per-tab cache.
   function scopedCache(cache,s){const seed=likeSeed(s.category),key=k=>k==='random'?discoveryScope(s):k==='similar'&&seed?'similar:like:'+seed:k;return {get:k=>cache.get(key(k)),set:(k,v)=>cache.set(key(k),v),delete:k=>cache.delete(key(k))};}
   const isRandomScope=k=>typeof k==='string'&&k.length<=8192&&/^(random:(category|mix):[^\s]+|similar:like:[A-Za-z0-9_-]{11})$/.test(k);
-  // The interest a search came from, if any, for explaining a pick.
-  function queryInterest(s,query){
-    if((s.category||'All')!=='All')return '';
-    return (s.interests||[]).find(k=>(Object.hasOwn(CATEGORY_TOPICS,k)?CATEGORY_TOPICS[k]:[k]).some(t=>query===t||query.startsWith(t+' ')))||'';
-  }
-  function discoveryTopic(s,broad,history,rng=Math.random){
-    const category=s.category||'All';let choices;
-    if(category!=='All'&&category!=='Discovery')choices=(Object.hasOwn(CATEGORY_TOPICS,category)?CATEGORY_TOPICS[category]:null)||[category,category+' documentary',category+' tutorial',category+' interview',category+' history',category+' creative process',category+' beginner guide',category+' explained'];
-    else if(category==='All'&&s.interests.length&&rng()*100>=s.surprisePct){
-      const interest=s.interests[Math.floor(rng()*s.interests.length)];choices=(Object.hasOwn(CATEGORY_TOPICS,interest)?CATEGORY_TOPICS[interest]:null)||[interest,interest+' documentary',interest+' tutorial',interest+' interview',interest+' explained'];
-    }else{
-      const selected=new Set(s.interests.flatMap(k=>(Object.hasOwn(CATEGORY_TOPICS,k)?CATEGORY_TOPICS[k]:null)||[k]));
-      choices=category==='All'&&s.interests.length?broad.filter(t=>!selected.has(t)):broad;
-      if(!choices.length)choices=broad;
-    }
-    const unused=choices.filter(t=>!history.has(t));
-    if(!unused.length)for(const t of choices)history.delete(t);
-    const pool=unused.length?unused:choices,topic=pool[Math.floor(rng()*pool.length)];
-    history.add(topic);while(history.size>100)history.delete(history.values().next().value);
-    return topic;
-  }
   // Conservative, metadata-only song recognition. Search rankings alone are
   // not evidence that a result is a song. Prefer fewer cards over filler.
-  const isMusicQuery=topic=>CATEGORY_TOPICS.Music.includes(topic);
   function isSong(v){
     const title=String(v?.title||'').normalize('NFKC').toLowerCase();
     const channel=String(v?.channel||'').normalize('NFKC').trim();
@@ -164,69 +130,56 @@
     return a;
   }
   const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id);
-  // Subscription pages are normally in newest-first order. Shuffle in small
-  // bands rather than randomizing a whole week of uploads.
-  function freshSubscriptions(list,rng=Math.random){
-    const out=[];
-    for(let i=0;i<list.length;i+=10)out.push(...shuffle(list.slice(i,i+10),rng));
-    return out;
-  }
-  function mix(src, raw, excluded=new Set(), recent=new Set(), rng=Math.random, {allowRecent=true,locked=[],limit,channelSeed=[]}={}) {
+  /* Build one batch: filter each source, then let the ranking module choose.
+   * Blocks and exclusions are applied here, before ranking, so no fallback can
+   * bring them back. */
+  function mix(src, raw, excluded=new Set(), recent=new Set(), rng=Math.random, {allowRecent=true,locked=[],limit,shown=[],previous=[],strict=false,caps}={}) {
     const s=settings(raw);if(Number.isInteger(limit)&&limit>0)s.total=Math.min(s.total,limit);
     const w=weights(s), target=quotas(w,s.total), allowed=allowFilter(s);
     const blocked=new Set([...excluded,...(src.history||[]).map(v=>v.id)]);
-    const used=new Set(blocked), channels=new Map(), result=[], counts={subs:0,similar:0,random:0};
-    for(const v of channelSeed)if(v.channel)channels.set(v.channel,(channels.get(v.channel)||0)+1);
     // Already displayed progressive cards are immutable; fill only the remaining quota.
+    const keep=[],used=new Set(blocked);
     for(const v of locked){
-      if(result.length>=s.total||!KEYS.includes(v.src)||!w[v.src]||!validId(v.id)||!v.title||used.has(v.id))continue;
-      used.add(v.id);result.push(v);counts[v.src]++;
-      if(v.channel)channels.set(v.channel,(channels.get(v.channel)||0)+1);
+      if(keep.length>=s.total||!KEYS.includes(v.src)||!w[v.src]||!validId(v.id)||!v.title||used.has(v.id))continue;
+      used.add(v.id);keep.push(v);
     }
-    const subIds=new Set((src.subs||[]).map(v=>v.id));
-    const similarIds=new Set((src.similar||[]).map(v=>v.id));
-    const pools=Object.fromEntries(KEYS.map(k=>{
-      const seen=new Set();
-      const list=(src[k]||[]).filter(v=>{
-        if(!validId(v.id)||!v.title||seen.has(v.id)||blocked.has(v.id)||!allowed(v))return false;
-        if(k!=='subs' && w.subs>0 && subIds.has(v.id))return false;
-        if(k==='random' && w.similar>0 && similarIds.has(v.id))return false;
-        seen.add(v.id);return true;
-      });
-      return [k,k==='subs'?freshSubscriptions(list,rng):shuffle(list,rng)];
-    }));
-    function take(k, allowRecent, cap) {
-      const p=pools[k];
-      const i=p.findIndex(v=>!used.has(v.id)&&(allowRecent||!recent.has(v.id))&&(!v.channel||(channels.get(v.channel)||0)<cap));
-      if(i<0)return false;
-      const [v]=p.splice(i,1); used.add(v.id); counts[k]++;
-      if(v.channel)channels.set(v.channel,(channels.get(v.channel)||0)+1);
-      result.push({...v,src:k});return true;
-    }
-    // Exhaust fresh candidates (including alternate enabled sources) before
-    // repeating recommendations. Quotas are targets, not a reason to repeat.
-    for(const repeat of allowRecent?[false,true]:[false]) {
-      for(const cap of [2,Infinity])
-        for(const k of KEYS)while(result.length<s.total&&counts[k]<target[k]&&take(k,repeat,cap)){}
-      for(const cap of [2,Infinity])while(result.length<s.total){
-        const order=KEYS.filter(k=>w[k]>0).sort((a,b)=>counts[a]/w[a]-counts[b]/w[b]);
-        if(!order.some(k=>take(k,repeat,cap)))break;
-      }
-    }
-    return {items:shuffle(result,rng),counts,target};
+    // A video found by several sources belongs to the first: subscribed, similar, discovery.
+    const pools=Object.fromEntries(KEYS.map(k=>[k,!w[k]?[]:(src[k]||[]).filter(v=>{
+      if(!validId(v.id)||!v.title||used.has(v.id)||!allowed(v))return false;
+      used.add(v.id);return true;
+    })]));
+    const ctx=R.rankingContext({interests:s.category==='All'?s.interests:[],knownCreators:(src.subs||[]).map(v=>v.channel).filter(Boolean),rng});
+    const {items,counts}=R.compose({pools,target,weight:w,total:s.total,caps,recent,allowRecent,strict,locked:keep,shown,previous,ctx});
+    return {items,counts,target};
   }
-  // Reserve slots once; never replace a card the user can already see.
+  // Reserve slots once; never replace a card the user can already see. Sources
+  // alternate in proportion to their quotas, so no row belongs to one source.
   function progressiveSlots(raw,rng=Math.random){
-    const s=settings(raw),q=quotas(weights(s),s.total);
-    return shuffle(KEYS.flatMap(k=>Array.from({length:q[k]},()=>({source:k,item:null}))),rng);
+    const s=settings(raw),q=quotas(weights(s),s.total),total=KEYS.reduce((n,k)=>n+q[k],0);
+    const placed={subs:0,similar:0,random:0},order=shuffle(KEYS,rng);
+    return Array.from({length:total},(_,i)=>{
+      const owed=k=>(i+1)*q[k]/total-placed[k];
+      const source=order.filter(k=>placed[k]<q[k]).reduce((a,b)=>owed(b)>owed(a)+1e-9?b:a);
+      placed[source]++;return {source,item:null};
+    });
+  }
+  // The first free slot with the fewest cards of the same topic or creator close by.
+  function roomiestSlot(slots,v,matches){
+    let best=-1,fewest=Infinity;
+    slots.forEach((slot,i)=>{
+      if(slot.item||!matches(slot))return;
+      const near=slots.slice(Math.max(0,i-3),i+4).filter(x=>x.item&&(v.topic&&x.item.topic===v.topic||v.channel&&x.item.channel===v.channel)).length;
+      if(near<fewest){fewest=near;best=i;}
+    });
+    return best;
   }
   function placeSlots(slots,items,overflow=false){
     const used=new Set(slots.filter(x=>x.item).map(x=>x.item.id)),added=[];
     function pass(allowOverflow){
       for(const v of items){
         if(used.has(v.id))continue;
-        let i=slots.findIndex(x=>!x.item&&x.source===v.src);
-        if(i<0&&allowOverflow)i=slots.findIndex(x=>!x.item);
+        let i=roomiestSlot(slots,v,x=>x.source===v.src);
+        if(i<0&&allowOverflow)i=roomiestSlot(slots,v,()=>true);
         if(i<0)continue;
         slots[i].item=v;used.add(v.id);added.push(i);
       }
@@ -243,9 +196,11 @@
     const blocked=new Set(locked.map(v=>v.id));
     const earlier=KEYS.slice(0,KEYS.indexOf(key));
     for(const k of earlier)if(weights(s)[k])for(const v of out[k]||[])blocked.add(v.id);
-    // Reuse the normal channel cap, freshness ordering and history exclusion.
+    // Keep the soft limits of the whole batch: the first page to arrive must not
+    // take the slots that later pages need for variety.
+    const target=quotas(weights(s),s.total)[key];
     const solo={...s,subsPct:key==='subs'?100:0,similarPct:key==='similar'?100:0,randomPct:key==='random'?100:0};
-    return mix(out,solo,blocked,recent,rng,{allowRecent:false,limit:count,channelSeed:locked}).items;
+    return mix(out,solo,blocked,recent,rng,{allowRecent:false,limit:count,shown:locked,strict:true,caps:{[key]:R.topicCap(key,target)}}).items;
   }
   // Coalesce identical requests only within the same cancellation/privacy scope.
   function createDeduper(){
@@ -278,6 +233,10 @@
   function extras(v){
     const out={},id=channelId(v.channelId);
     if(id)out.channelId=id;if(typeof v.why==='string'&&v.why)out.why=v.why.slice(0,160);
+    // Provenance for ranking: the search or starting video, and the place on that page.
+    if(typeof v.topic==='string'&&v.topic)out.topic=v.topic.slice(0,120);
+    if(Number.isInteger(v.rank)&&v.rank>=0&&v.rank<1000)out.rank=v.rank;
+    if(Number.isFinite(v.age)&&v.age>=0)out.age=v.age;
     return out;
   }
   // Channel links come from YouTube's own link data, never from the name.
@@ -355,7 +314,7 @@
     const failure=results.find(r=>r.status==='rejected');if(failure)throw failure.reason;
   }
   const pickN=(arr,n)=>shuffle(arr).slice(0,n);
-  async function acquireSources(s,{cache,recent,seedHistory,signal,metrics,read,readRelated,discoveryQueries,limited,onSource=()=>{}}, {cachedOnly=false,allowStale=false,extend=false,targets=[],historyOnly=false,excluded=new Set()}={}) {
+  async function acquireSources(s,{cache,recent,seedHistory,signal,metrics,read,readRelated,nextSearch,limited,onSource=()=>{}}, {cachedOnly=false,allowStale=false,extend=false,targets=[],historyOnly=false,excluded=new Set()}={}) {
     const out=cachedSources(cache,s,cachedOnly&&allowStale), warnings=[],needed=neededSources(s), attempts={similar:0,random:0};
     const like=likeSeed(s.category);
     const failed=new Set(),isBlocked=blockFilter(s),allowed=allowFilter(s);
@@ -404,18 +363,24 @@
       }
       attempts[k]++;
       return get(k,async()=>{
-        if(k==='random'){const query=discoveryQueries(1)[0],interest=queryInterest(s,query),because=interest?'From your interest: '+interest:'From the search “'+query+'”',items=await read('/results?search_query='+encodeURIComponent(query),60,'random');return pickN((s.category==='Music'||isMusicQuery(query)?items.filter(isSong):items).filter(allowed),24).map(v=>({...v,why:because}));}
+        // Keep YouTube's order on each page; ranking uses it as a relevance signal.
+        if(k==='random'){
+          const {query,topic,category,interest}=nextSearch();
+          const why=interest?'From your interest: '+interest:'From the search “'+query+'”';
+          const items=await read('/results?search_query='+encodeURIComponent(query),60,'random');
+          return (category==='Music'?items.filter(isSong):items).filter(allowed).slice(0,24).map((v,rank)=>({...v,why,topic,rank}));
+        }
         const title=[...out.subs,...out.similar].find(v=>v.id===id)?.title;
         const why=id===like?'':title?'Because of “'+title+'”':out.history.some(v=>v.id===id)?'From your watch history':'';
-        return (await readRelated(id)).filter(v=>v.id!==like).map(v=>({...v,why}));
+        return (await readRelated(id)).filter(v=>v.id!==like).map((v,rank)=>({...v,why,topic:id===like?'':T.seedTopic(id),rank}));
       },append);
     }
     // Start independent requests together. Related videos only depend on seed pools.
     const bases=settle([s.subsPct>0||!cacheFresh(cache.get('similar'))||extend?base('subs','/feed/subscriptions',160):Promise.resolve(),base('history','/feed/history',40)]);
-    // One page holds about 20 videos. Request the pages a large quota needs
-    // together instead of discovering the shortfall one page at a time.
+    // Request the pages a quota needs together, each on a different topic. Unused
+    // videos stay in the pool and supply later batches without new requests.
     const quota=quotas(weights(s),s.total);
-    const pages=k=>k==='random'?(quota[k]<8?1:quota[k]<=24||extend?2:3):like||quota[k]<=14?1:2;
+    const pages=k=>Math.min(extend?2:4,k==='random'?R.searchPages(quota[k]):like?1:R.relatedPages(quota[k]));
     const initial=k=>wanted(k)&&(extend||!cacheFresh(cache.get(k)))?settle(Array.from({length:pages(k)},()=>one(k))):Promise.resolve();
     const random=initial('random'), similar=bases.then(()=>initial('similar'));
     await settle([random,similar]);
@@ -423,7 +388,7 @@
     // Fresh cached pools are not automatically expanded on an ordinary cache hit.
     const max=extend?2:4;
     for(let round=1;round<max;round++){
-      const keys=['similar','random'].filter(k=>wanted(k)&&!failed.has(k)&&attempts[k]>0&&attempts[k]<max&&(needsMore(out,s,k,excluded,recentIds)||(!extend&&k==='random'&&attempts[k]<2&&quotas(weights(s),s.total).random>=8)));
+      const keys=['similar','random'].filter(k=>wanted(k)&&!failed.has(k)&&attempts[k]>0&&attempts[k]<max&&needsMore(out,s,k,excluded,recentIds));
       if(!keys.length)break;
       const results=await Promise.allSettled(keys.map(one));
       const failure=results.find(r=>r.status==='rejected');if(failure)throw failure.reason;
@@ -453,7 +418,7 @@
     const recent=(Array.isArray(raw.recent)?raw.recent:[]).filter(pair=>Array.isArray(pair)&&validId(pair[0])&&Number.isFinite(pair[1])&&pair[1]<=now&&now-pair[1]<RECENT_TTL).sort((a,b)=>a[1]-b[1]).slice(-500);
     const strings=(a,n)=>Array.isArray(a)?[...new Set(a.filter(x=>typeof x==='string'&&x.length<=100))].slice(-n):[];
     const past=t=>Number.isFinite(t)&&t>=0&&t<=now?t:0;
-    return {cache,recent,category:typeof raw.category==='string'&&raw.category.length<=40?raw.category:'All',view:cleanView(raw.view,now),like:cleanLike(raw.like),topics:strings(raw.topics,100),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt),blockedUntil:Number.isFinite(raw.blockedUntil)&&raw.blockedUntil>now?Math.min(raw.blockedUntil,now+60000):0};
+    return {cache,recent,category:typeof raw.category==='string'&&raw.category.length<=40?raw.category:'All',view:cleanView(raw.view,now),like:cleanLike(raw.like),topics:strings(raw.topics,T.MAX_SEARCH_HISTORY),seeds:strings(raw.seeds,100).filter(id=>validId(id)&&[...(cache.subs?.items||[]),...(cache.history?.items||[])].some(v=>v.id===id)),refreshAt:past(raw.refreshAt),moreAt:past(raw.moreAt),blockedUntil:Number.isFinite(raw.blockedUntil)&&raw.blockedUntil>now?Math.min(raw.blockedUntil,now+60000):0};
   }
   // New lockup renderers put duration in thumbnail badges rather than metadata.
   // Only inspect thumbnail badge objects, never titles or view counts.
@@ -490,7 +455,7 @@
     }
     throw new Error('YouTube page data unavailable');
   }
-  const api={MAX_OPENED,likeSeed,queryInterest,findChannelId,channelId,cleanLike,MAX_HIDDEN,MAX_CHANNELS,MAX_WORDS,BLOCK_KEYS,fold,blockFilter,allowFilter,BUILTIN_CATEGORIES,MAX_CUSTOM,customCategories,categories,categoryName,categorySettings,discoveryScope,scopedCache,discoveryTopic,isMusicQuery,isSong,progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,freshSubscriptions,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
+  const api={ageDays:R.ageDays,MAX_OPENED,likeSeed,findChannelId,channelId,cleanLike,MAX_HIDDEN,MAX_CHANNELS,MAX_WORDS,BLOCK_KEYS,fold,blockFilter,allowFilter,BUILTIN_CATEGORIES,MAX_CUSTOM,customCategories,categories,categoryName,categorySettings,discoveryScope,scopedCache,isSong,progressiveSlots,placeSlots,progressivePick,createDeduper,intervalUnion,DEFAULTS,KEYS,settings,weights,quotas,shuffle,validId,mix,initialData,cacheFresh,cacheUsable,needsMore,createLimiter,neededSources,cachedSources,acquireSources,STALE_TTL,cleanState,thumbnailDuration,TTL,EMPTY_TTL,RECENT_TTL,VIEW_TTL,MAX_VIEW,viewKey,cleanView,cleanPosition,viewMatches,validAccountKey,avatarHint};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else globalThis.MixFeedEngine=api;
 })();

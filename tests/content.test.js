@@ -1,7 +1,8 @@
 // A small DOM/network harness exercises the actual content-script orchestration.
 // This is not a browser integration test; Firefox/YouTube still need smoke tests.
 const test=require('node:test');const assert=require('node:assert/strict');const vm=require('node:vm');const fs=require('node:fs');const path=require('node:path');const {webcrypto}=require('node:crypto');
-const scripts=['engine.js','content.js'].map(f=>fs.readFileSync(path.join(__dirname,'../extension',f),'utf8'));
+const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../extension/manifest.json'),'utf8'));
+const scripts=manifest.content_scripts[0].js.map(f=>fs.readFileSync(path.join(__dirname,'../extension',f),'utf8'));
 const wait=async(pred)=>{for(let i=0;i<200;i++){if(pred())return;await new Promise(r=>setTimeout(r,5));}assert.fail('timed out waiting for fixture');};
 class FakeNode{
   constructor(tag='text'){this.tag=tag;this.children=[];this.parentElement=null;this.attrs={};this.className='';this.listeners={};this.textContent='';this.root=false;this.dataset={};this.classList={contains:c=>this.className.split(' ').includes(c),add:c=>{if(!this.classList.contains(c))this.className+=' '+c;},remove:c=>{this.className=this.className.split(' ').filter(x=>x!==c).join(' ');}};}
@@ -51,7 +52,7 @@ test('content script fetches before grid mount and paints independent sources be
     // Allow time for the measurement to distinguish partial and complete DOM insertion.
     await new Promise(r=>setTimeout(r,15));f.releaseRelated();await wait(()=>f.logs.length===1);
     const m=f.logs[0];assert.equal(f.cards().length,24);assert(early.every(c=>f.cards().includes(c)));assert.equal(new Set(f.cards().map(c=>c.dataset.videoId)).size,24);
-    assert(m.firstCardsMs<m.completeFeedMs);assert(m.mountMs<=m.firstCardsMs);assert(m.networkActiveMs<=m.elapsedMs+1);assert.equal(m.requests,3);assert.equal(m.requestTimings.length,3);assert(m.sourceTimings.subs.lastSettledMs<m.sourceTimings.similar.lastSettledMs);assert(m.requestTimings.every(r=>r.networkMs>=0&&r.queueWaitMs>=0));assert(!('requestMs' in m));
+    assert(m.firstCardsMs<m.completeFeedMs);assert(m.mountMs<=m.firstCardsMs);assert(m.networkActiveMs<=m.elapsedMs+1);assert.equal(m.requests,5);assert.equal(m.requestTimings.length,5);assert(m.sourceTimings.subs.lastSettledMs<m.sourceTimings.similar.lastSettledMs);assert(m.requestTimings.every(r=>r.networkMs>=0&&r.queueWaitMs>=0));assert(!('requestMs' in m));
     assert.equal(f.state().view.items.length,24);
   }finally{f.releaseRelated();f.close();}
 });
@@ -228,20 +229,20 @@ test('the offer to hide the original feed is shown once and answered for good',a
 
 const more=f=>f.box().querySelectorAll('button').find(b=>b.attrs['data-mixfeed-action']==='more');
 test('nearing the end prepares the next batch once, and Load more then needs no request',async()=>{
-  const f=harness({mount:true,unique:true,extraSettings:{subsPct:0,similarPct:100,randomPct:0}});try{
+  const f=harness({mount:true,unique:true,extraSettings:{total:48,subsPct:0,similarPct:100,randomPct:0}});try{
     await wait(()=>f.logs.length===1);f.advance(4000);const before=ids(f);
     f.scroll();await wait(()=>f.logs.some(m=>m.mode==='prefetch'));const sent=f.requests.length;assert.deepEqual(ids(f),before);
     f.advance(4000);f.scroll();await new Promise(r=>setTimeout(r,300));assert.equal(f.requests.length,sent);
     more(f).emit('click');await wait(()=>f.logs.some(m=>m.mode==='more'));
-    assert.equal(f.requests.length,sent);assert.equal(f.cards().length,48);assert.equal(new Set(ids(f)).size,48);assert.deepEqual(ids(f).slice(0,24),before);
+    assert.equal(f.requests.length,sent);assert(f.cards().length>=90);assert.equal(new Set(ids(f)).size,f.cards().length);assert.deepEqual(ids(f).slice(0,48),before);
   }finally{f.close();}
 });
 test('Load more joins a batch already being prepared; changing topic cancels it',async()=>{
-  const open=()=>harness({mount:true,unique:true,extraSettings:{subsPct:0,similarPct:100,randomPct:0}});
+  const open=()=>harness({mount:true,unique:true,extraSettings:{total:48,subsPct:0,similarPct:100,randomPct:0}});
   for(const action of ['more','topic']){
     const f=open();try{
       await wait(()=>f.logs.length===1);f.advance(4000);f.holdRelated();f.scroll();await wait(()=>f.relatedStarted());const sent=f.requests.length;
-      if(action==='more'){more(f).emit('click');await tick();assert.equal(f.requests.length,sent);f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='more'));assert(f.cards().length>24);}
+      if(action==='more'){more(f).emit('click');await tick();assert.equal(f.requests.length,sent);f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='more'));assert(f.cards().length>48);}
       else{chip(f,'Gaming').emit('click');await wait(()=>f.logs.some(m=>m.mode==='category'));f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='prefetch'));assert(f.logs.find(m=>m.mode==='prefetch').cancelled);assert.equal(f.state().category,'Gaming');}
     }finally{f.releaseRelated();f.close();}
   }

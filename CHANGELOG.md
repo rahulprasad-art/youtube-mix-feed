@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.0 — Ranked recommendations
+Phase 1 of the [recommendation upgrade](docs/upgrade-plan.md).
+- Rank candidates by page position, freshness, interests and new creators instead of picking at random. View counts are not used.
+- Give every category at least ten subtopics, rotated between refreshes, and limit how many videos one search or starting video can supply.
+- Keep the same creator and topic apart within a row, including while cards are still arriving.
+- Leave out near-identical titles, while keeping numbered episodes.
+- Read upload ages in the page language.
+- Replace Music searches that returned few recognizable songs.
+- Load two starting videos and two or more searches for a new mix. Later batches reuse the unused videos.
+- No new permissions. Live YouTube verification remains pending.
+
 ## 1.5.0 — A smarter feed
 - Add "More like this" to the video menu: a temporary feed built from one video, restored like any other feed.
 - Skip videos already opened from Mix Feed, on by default, with an off switch and a clear button. Only video IDs are stored, locally.

@@ -2,7 +2,7 @@
 
 **Your YouTube homepage, your choice.**
 
-![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.5.0-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
+![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.6.0-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
 
 Mix Feed is a Firefox extension that lets you decide what appears on your YouTube homepage. Instead of relying entirely on YouTube's default recommendations, create a custom mix of subscriptions, related videos and fresh discoveries.
 
@@ -18,7 +18,8 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 - **Explained picks:** See which video, search or interest led to each similar or discovery pick.
 - **Length filter:** Set a minimum and maximum video length.
 - **Custom feed balance:** Adjust the relative weight of each source and choose between 8 and 48 videos per batch.
-- **Fewer repeats:** Deduplicate videos and prioritise fresh recommendations and creator diversity.
+- **Ranked, varied picks:** Videos are ranked by relevance, freshness, your interests and new creators, then spread across topics and channels. View counts are not used.
+- **Fewer repeats:** Skip duplicates, near-identical titles and videos shown recently.
 - **Shuffle, Refresh and Load more:** Explore additional videos without unnecessarily refetching cached results.
 - **Session caching:** Retain recommendations across navigation within the same tab.
 - **Optional homepage replacement:** Hide YouTube's original feed once Mix Feed loads.
@@ -28,7 +29,7 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 
 **Requirements:** Desktop Firefox 140 or newer. No API key, additional account or build step is required. A YouTube account is needed for subscription-based recommendations.
 
-Version 1.5.0 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
+Version 1.6.0 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
 
 ### Install from source (temporary)
 
@@ -104,13 +105,16 @@ youtube-mix-feed/
 │   ├── manifest.json    # Firefox extension configuration
 │   ├── background.js    # Per-tab session state
 │   ├── content.js       # YouTube integration and feed rendering
-│   ├── engine.js        # Selection, parsing and cache helpers
+│   ├── engine.js        # Settings, filters, acquisition and cache helpers
+│   ├── ranking.js       # Scoring, diversity and ordering
+│   ├── topics.js        # Topic catalogue and search rotation
 │   ├── popup.html       # Settings interface
 │   ├── popup.js         # Settings logic
 │   ├── popup.css        # Settings styles
 │   ├── styles.css       # Feed styles
 │   ├── privacy.html     # Privacy notice
 │   └── icon-*.png       # Extension icons
+├── docs/                # Upgrade plan and architecture
 ├── tests/               # Regression tests and manifest validation
 ├── .github/workflows/   # Continuous integration
 ├── CHANGELOG.md
