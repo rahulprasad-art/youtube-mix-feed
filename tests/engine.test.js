@@ -30,3 +30,63 @@ test('view expires independently of candidate pools',()=>{const now=5000000;asse
 test('view sanitizes duplicates, invalid categories, fields and size',()=>{const now=5000000,items=[{...v(1),src:'subs',extra:'private'},{...v(1),src:'random'},{...v(2),src:'invalid'},...pool(3,300).map(v=>({...v,src:'random'}))];const result=E.cleanView(viewFixture(now,items),now);assert.equal(result.items.length,E.MAX_VIEW);assert.equal(new Set(result.items.map(x=>x.id)).size,E.MAX_VIEW);assert.equal(result.items[0].extra,undefined);});
 test('view key changes on source/history settings but not original feed visibility',()=>{const now=Date.now(),view=E.cleanView(viewFixture(now),now),s={...base,enabled:true};assert(E.viewMatches(view,s,now));assert(E.viewMatches(view,{...s,hideOriginal:true},now));assert(!E.viewMatches(view,{...s,total:32},now));assert(!E.viewMatches(view,{...s,useHistory:true},now));assert(!E.viewMatches(view,{...s,enabled:false},now));});
 test('avatar hint uses only known HTTPS avatar paths and ignores resize suffix',()=>{assert.equal(E.avatarHint('https://yt3.ggpht.com/a-/abc=s88-c-k-c0x00ffffff-no-rj'),'https://yt3.ggpht.com/a-/abc');assert.equal(E.avatarHint('https://lh3.googleusercontent.com/a/abc=s64?foo=bar'),'https://lh3.googleusercontent.com/a/abc');assert.equal(E.avatarHint('https://example.com/a/abc'),'');assert.equal(E.avatarHint('https://yt3.ggpht.com/default.jpg'),'');assert.equal(E.avatarHint('http://yt3.ggpht.com/a/abc'),'');});
+
+test('custom categories are trimmed, unique and bounded',()=>{
+  assert.deepEqual(E.customCategories(['  Classic   cars ','classic CARS','music','All','Discovery','',null,7,'x'.repeat(41),'bad\u0000label','y'.repeat(40)]),['Classic cars','y'.repeat(40)]);
+  assert.equal(E.customCategories(Array.from({length:12},(_,i)=>'Topic '+i)).length,E.MAX_CUSTOM);assert.equal(E.MAX_CUSTOM,8);
+  assert.deepEqual(E.customCategories('Cars'),[]);
+});
+test('category settings use discovery only and unknown names fall back to All',()=>{
+  const raw={subsPct:50,similarPct:30,randomPct:20,customCategories:['Cars']};
+  for(const name of ['Discovery','Gaming','Cars']){const s=E.categorySettings(raw,name);assert.equal(s.category,name);assert.deepEqual(E.weights(s),{subs:0,similar:0,random:100});}
+  const all=E.categorySettings(raw,'Removed');assert.equal(all.category,'All');assert.deepEqual(E.weights(all),{subs:50,similar:30,random:20});
+});
+test('categories keep separate discovery pools but share the other sources',()=>{
+  const cache=new Map(),gaming=E.scopedCache(cache,E.categorySettings({},'Gaming')),science=E.scopedCache(cache,E.categorySettings({},'Science'));
+  gaming.set('random','games');gaming.set('subs','shared');
+  assert.equal(gaming.get('random'),'games');assert.equal(science.get('random'),undefined);assert.equal(science.get('subs'),'shared');assert.equal(cache.has('random'),false);
+});
+test('saved state keeps only the eight newest category pools',()=>{
+  const now=1e9,names=E.BUILTIN_CATEGORIES.slice(0,10),scope=n=>E.discoveryScope(E.categorySettings({},n)),cache={};
+  names.forEach((n,i)=>{cache[scope(n)]={time:now-1000*(i+1),items:[{id:String(i).padStart(11,'0'),title:n}]};});
+  assert.deepEqual(Object.keys(E.cleanState({cache},now).cache).sort(),names.slice(0,8).map(scope).sort());
+});
+test('discovery topics follow interests and the unexpected setting',()=>{
+  const broad=['broad one','broad two'];
+  const pick=(surprisePct,category='All')=>{const s=E.categorySettings({interests:['Cars'],customCategories:['Cars'],surprisePct},category),history=new Set();return Array.from({length:30},()=>E.discoveryTopic(s,broad,history));};
+  assert(pick(0).every(t=>t.startsWith('Cars')));
+  assert(pick(100).every(t=>broad.includes(t)));
+  assert(pick(100,'Cars').every(t=>t.startsWith('Cars')));
+  assert(pick(0,'Discovery').every(t=>broad.includes(t)));
+});
+test('music filter accepts recognizable songs and rejects filler',()=>{
+  for(const v of [{title:'Artist - Song (Official Music Video)',duration:'3:40'},{title:'Song (Official Audio)'},{title:'Song',channel:'Artist - Topic'},{title:'Song',channel:'ArtistVEVO'},{title:'Song (Official Audio)',duration:'20:00'}])assert.equal(E.isSong(v),true,v.title);
+  for(const v of [{title:'Song'},{title:''},{title:'Official Music Video reaction'},{title:'Best songs compilation (Official Audio)'},{title:'Song (Official Audio)',duration:'20:01'},{title:'Song (Official Audio)',duration:'1:00:00'}])assert.equal(E.isSong(v),false,v.title);
+});
+
+test('block lists are cleaned and bounded',()=>{
+  const s=E.settings({blockedChannels:[' Some  Channel ','some channel',null,''],blockedWords:['x'.repeat(61),'prank'],hiddenVideos:[{id:'bad'},{...v(1),extra:1},v(1)]});
+  assert.deepEqual(s.blockedChannels,['Some Channel']);assert.deepEqual(s.blockedWords,['prank']);assert.deepEqual(s.hiddenVideos,[{id:v(1).id,title:'Video 1'}]);
+  const many=E.settings({hiddenVideos:pool(1,E.MAX_HIDDEN+5)}).hiddenVideos;assert.equal(many.length,E.MAX_HIDDEN);assert.equal(many.at(-1).id,v(E.MAX_HIDDEN+5).id);
+});
+test('blocked words match whole words, any case and special characters literally',()=>{
+  const hit=(word,title)=>E.blockFilter(E.settings({blockedWords:[word]}))({id:v(1).id,title});
+  assert(hit('art','Modern ART today'));assert(!hit('art','Party time'));assert(hit('gone wrong','Prank (gone  wrong)'));
+  assert(hit('c++','Learn C++ now'));assert(!hit('a.c','abc'));assert(!hit('caf','café tour'));assert(hit('猫','かわいい猫の動画'));
+});
+test('blocked videos never appear from any source, even when the feed runs short',()=>{
+  const s={...base,hiddenVideos:[v(1)],blockedChannels:['C2'],blockedWords:['video 3']};
+  const r=E.mix({subs:pool(1,4),similar:pool(1,4),random:pool(1,4),history:[]},s);assert.deepEqual(r.items.map(x=>x.id),[v(4).id]);
+  assert.equal(E.needsMore({subs:[],similar:[],random:pool(1,3),history:[]},E.settings({...s,total:8}),'random'),true);
+});
+test('length filter bounds are inclusive, drop livestreams and keep unknown lengths',()=>{
+  const ok=(duration,raw)=>E.allowFilter(E.settings(raw))({...v(1),duration}),range={minMinutes:5,maxMinutes:10};
+  assert(ok('5:00',range));assert(ok('10:00',range));assert(!ok('4:59',range));assert(!ok('10:01',range));assert(!ok('1:00:00',range));
+  assert(!ok('LIVE',range));assert(ok('',range));assert(ok('LIVE',{}));
+  assert.equal(E.settings({minMinutes:20,maxMinutes:10}).maxMinutes,0);
+});
+test('length limits are part of the saved feed key; default keys are unchanged',()=>{
+  assert.equal(E.viewKey(base),'40:35:25:24:0');const s=E.categorySettings({...base,enabled:true,minMinutes:5},'Gaming'),now=Date.now();
+  const view=E.cleanView({id:'x',key:E.viewKey(s),time:now,items:[{...v(1),src:'random'}]},now);
+  assert(E.viewMatches(view,s,now));assert(!E.viewMatches(view,{...s,minMinutes:10},now));
+});

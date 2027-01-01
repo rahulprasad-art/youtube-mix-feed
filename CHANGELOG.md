@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.4.0 — Not for me
+- Add a menu to every video to hide it, block its channel or block a word in titles, with Undo. Cards disappear without rebuilding the feed.
+- Add minimum and maximum video length. A length limit also hides livestreams.
+- Add a "Filters and blocked" section to the popup for reviewing and removing blocks.
+- Do not use blocked subscription videos as starting points for similar videos.
+- Fix the category row sliding under the toolbar while scrolling. Both rows now stay visible together, and categories scroll sideways in narrow windows.
+- Store block lists in extension-local storage and update the privacy notice. No new permissions. Live YouTube verification remains pending.
+
+## 1.3.2 — Cooldown fix and single source folder
+- Fix the 60-second YouTube rate-limit cooldown restarting when a category or setting was changed before it ended.
+- Keep the extension only in `extension/`. Version 1.3 had been added at the repository root while tests, packaging and the install steps still used 1.2.5.
+- Update the toolbar tests and add regression tests for cooldowns, categories, interests and the Music filter. No new permissions. Live Firefox verification remains pending.
+
+## 1.3.0–1.3.1 — Categories and interests
+- Add category chips that open discovery-only feeds, including up to eight custom categories.
+- Add discovery interests and an "unexpected searches" setting for the Discovery portion of All.
+- Keep only recognizable songs in Music results, using titles, channel names and durations.
+- Keep a separate session cache for each category, limited to eight, and remember the last selected category within the tab session.
+
 ## 1.2.5 — Reload toolbar fix
 - Mount the feed toolbar and loading placeholders before waiting for account recognition; preserve the toolbar while clearing private cards on account changes.
 - Reattach the toolbar before the active, non-hidden homepage grid if YouTube reorders its children.

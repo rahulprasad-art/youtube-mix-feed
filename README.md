@@ -2,7 +2,7 @@
 
 **Your YouTube homepage, your choice.**
 
-![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.2.0-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
+![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.4.0-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
 
 Mix Feed is a Firefox extension that lets you decide what appears on your YouTube homepage. Instead of relying entirely on YouTube's default recommendations, create a custom mix of subscriptions, related videos and fresh discoveries.
 
@@ -11,6 +11,9 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 - **Subscriptions:** Keep up with recent uploads from your favourite creators.
 - **Similar videos:** Find related content using subscription videos and, optionally, recent watch history.
 - **Discovery:** Explore unfamiliar creators, topics and video formats through rotating search queries.
+- **Category feeds:** Open a dedicated feed for topics such as Music, Gaming or Science, or add up to eight of your own.
+- **Not for me:** Hide a video, block its channel or block a word in titles, with Undo.
+- **Length filter:** Set a minimum and maximum video length.
 - **Custom feed balance:** Adjust the relative weight of each source and choose between 8 and 48 videos per batch.
 - **Fewer repeats:** Deduplicate videos and prioritise fresh recommendations and creator diversity.
 - **Shuffle, Refresh and Load more:** Explore additional videos without unnecessarily refetching cached results.
@@ -22,7 +25,7 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 
 **Requirements:** Desktop Firefox 140 or newer. No API key, additional account or build step is required. A YouTube account is needed for subscription-based recommendations.
 
-Version 1.2.0 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
+Version 1.4.0 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
 
 ### Install from source (temporary)
 
@@ -53,12 +56,28 @@ Weights are relative and do not have to add up to 100. Actual proportions depend
 
 **Shuffle** rearranges available candidates, **Refresh** fetches new candidates subject to a cooldown, and **Load more** appends additional recommendations when available.
 
+### Hiding what you don't want
+
+Use the **⋮** button on a video to hide it, never show its channel, or block a word or phrase. Blocks apply to every source and category. Manage the lists under **Filters and blocked** in the popup.
+
+- Blocked words match whole words in titles, in any letter case: "art" does not block "party".
+- Channels are matched by name, so a renamed channel needs blocking again, and channels with the same name are blocked together.
+- A length limit also hides livestreams. Videos whose length YouTube does not provide are still shown.
+- Up to 500 channels, 100 words and the 1,000 most recently hidden videos are kept. **Reset feed settings** does not clear these lists.
+
+### Categories and interests
+
+- **Category chips** above the feed open a discovery-only feed for one topic. **All** returns to your weighted mix. Music keeps only results that look like songs, so it may show fewer videos.
+- **Discovery interests** in the popup steer the Discovery portion of **All**. With none selected, discovery stays broad.
+- **Custom categories** are added in the popup. Their names are sent to YouTube as search terms, so avoid sensitive personal information.
+- **Unexpected discovery searches** sets the approximate chance of a broad search instead of one of your interests (20% by default).
+
 ## Privacy
 
 Mix Feed is disabled by default, and watch-history access is separately opt-in.
 
 - No developer-operated servers, analytics or third-party tracking.
-- Preferences are stored locally in Firefox.
+- Preferences, including blocked channels, blocked words and hidden videos, are stored locally in Firefox.
 - Candidate metadata and recent video IDs are kept in memory-only, per-tab session storage. Nonempty cached pools are reusable for 10 minutes; recent recommendation IDs are retained for reuse avoidance for up to one hour. Expired entries are pruned on access or save.
 - When enabled, the extension makes additional requests directly to YouTube using your existing browser session, including cookies normally sent to YouTube. These requests may influence YouTube's own recommendations.
 
@@ -89,7 +108,7 @@ youtube-mix-feed/
 
 ### Run checks
 
-Use Node.js 22 (matching CI). From the repository root:
+Use Node.js 24 (matching CI). From the repository root:
 
 ```bash
 node --test tests/*.test.js
