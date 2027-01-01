@@ -39,7 +39,8 @@ api.runtime.onMessage.addListener((message,sender)=>{
     const stored=(await api.storage.session.get(key))[key];
     if(message.type==='claim'){
       const state=E.cleanState(stored?.useHistory===config.useHistory&&stored.account===message.account?stored.state:undefined,Date.now(),config.useHistory);
-      if(!E.viewMatches(state.view,config))state.view=null;
+      state.category=E.categoryName(config,state.category);
+      if(!E.viewMatches(state.view,E.categorySettings(config,state.category)))state.view=null;
       await api.storage.session.set({[key]:{owner:message.owner,account:message.account,useHistory:config.useHistory,state}});
       return {ok:true,state};
     }
@@ -47,12 +48,13 @@ api.runtime.onMessage.addListener((message,sender)=>{
     if(message.type==='reset'){await api.storage.session.remove(key);return {ok:true};}
     if(message.type==='position'){
       const state=E.cleanState(stored.state,Date.now(),config.useHistory);
-      if(!E.viewMatches(state.view,config)||state.view.id!==message.viewId)return {ok:false};
+      if(!E.viewMatches(state.view,E.categorySettings(config,state.category))||state.view.id!==message.viewId)return {ok:false};
       state.view=E.cleanView({...state.view,position:message.position});
       await api.storage.session.set({[key]:{...stored,state}});return {ok:true};
     }
     const state=E.cleanState(message.state,Date.now(),config.useHistory);
-    if(!E.viewMatches(state.view,config))state.view=null;
+    state.category=E.categoryName(config,state.category);
+    if(!E.viewMatches(state.view,E.categorySettings(config,state.category)))state.view=null;
     await api.storage.session.set({[key]:{owner:message.owner,account:message.account,useHistory:config.useHistory,state}});
     return {ok:true};
   });
