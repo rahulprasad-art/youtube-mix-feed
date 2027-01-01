@@ -14,7 +14,7 @@ function searchPage(query,n){return Array.from({length:20},(_,i)=>v(n*1000+i,{ti
 async function acquire(s,{history=new Set(),cache=new Map(),recent=new Map(),rng=Math.random,options,page=searchPage}={}){
   const queries=[];
   const {out}=await E.acquireSources(s,{cache:E.scopedCache(cache,s),recent,seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},limited:()=>false,
-    read:async path=>{if(path==='/feed/subscriptions')return pool(1,60);const q=decodeURIComponent(path.split('=')[1]);queries.push(q);return page(q,1000+history.size+queries.length);},
+    read:async path=>{if(path==='/feed/subscriptions')return pool(1,60);const q=decodeURIComponent(path.split('=')[1]);queries.push(q);return page(q,1000+history.size*10+queries.length);},
     readRelated:async seed=>pool(200000+Number(seed)*100,20),nextSearch:()=>T.planSearch(s,history,rng)},options);
   return {out,queries};
 }
@@ -41,12 +41,13 @@ test('discovery plans follow interests evenly and the unexpected setting',()=>{
 });
 test('search history stays bounded',()=>{const history=new Set(Array.from({length:T.MAX_SEARCH_HISTORY},(_,i)=>'q'+i));T.planSearch({category:'Art'},history);assert.equal(history.size,T.MAX_SEARCH_HISTORY);assert(!history.has('q0'));});
 
-test('a topic feed spreads across subtopics, creators and rows',async()=>{
+test('a new topic feed covers two subtopics, and more as saved videos add up',async()=>{
   for(const category of ['Finance','Gaming','Cars'])for(const seed of SEEDS){
-    const rng=seeded(seed),s=E.categorySettings(base,category),{out,queries}=await acquire(s,{rng}),{items}=E.mix(out,s,new Set(),new Set(),rng);
-    assert.equal(items.length,24);assert.equal(new Set(queries).size,4);assert.equal(count(items,x=>x.topic).size,4);
-    assert(most(items,x=>x.topic)<=R.topicCap('random',24));assert(most(items,x=>x.channel)<=2);
-    for(let i=0;i+4<=24;i+=4)assert(most(items.slice(i,i+4),x=>x.topic)<=2,'row '+i/4);
+    const rng=seeded(seed),s=E.categorySettings(base,category),history=new Set(),cache=new Map(),first=await acquire(s,{rng,history,cache}),items=E.mix(first.out,s,new Set(),new Set(),rng).items;
+    assert.equal(items.length,24);assert.equal(first.queries.length,2);assert.equal(count(items,x=>x.topic).size,2);assert(most(items,x=>x.topic)<=13);assert(most(items,x=>x.channel)<=2);
+    for(let i=0;i+4<=20;i+=4)assert(most(items.slice(i,i+4),x=>x.topic)<=3,'row '+i/4);
+    const more=await acquire(s,{rng,history,cache,options:{refresh:true}}),third=await acquire(s,{rng,history,cache,options:{refresh:true}}),later=E.mix(third.out,s,new Set(),new Set(),rng).items;
+    assert.equal(more.queries.length,1);assert(count(later,x=>x.topic).size>=4);assert(most(later,x=>x.topic)<=7);
   }
 });
 test('a refreshed topic feed moves to other subtopics',async()=>{
@@ -58,8 +59,8 @@ test('the first search to arrive cannot fill a topic feed',()=>{
   const s=E.categorySettings(base,'Finance'),slots=E.progressiveSlots(s),random=pool(1,24,rank=>({topic:'Finance/A',rank}));
   const paint=()=>{E.placeSlots(slots,E.progressivePick({random},s,'random',slots,new Set()));return slots.map(x=>x.item).filter(Boolean);};
   assert.equal(paint().length,R.topicCap('random',24));assert.equal(paint().length,R.topicCap('random',24),'repainting adds nothing');
-  random.push(...pool(100,24,rank=>({topic:'Finance/B',rank})));const two=paint();assert.equal(count(two,x=>x.topic).get('Finance/B'),R.topicCap('random',24));
-  const final=E.mix({random},s,new Set(),new Set(),Math.random,{locked:two});assert.equal(final.items.length,24,'limits relax once nothing else is coming');
+  random.push(...pool(100,24,rank=>({topic:'Finance/B',rank})));assert.equal(paint().length,24);
+  const one=random.slice(0,24);assert.equal(E.mix({random:one},s,new Set(),new Set()).items.length,24,'limits relax once nothing else is coming');
 });
 test('source percentages are met and shortfalls are shared sensibly',()=>{
   const src={subs:pool(1,60),similar:pool(1000,60),random:pool(2000,60)};
@@ -109,9 +110,9 @@ test('ranking provenance survives saving and is cleaned',()=>{
   const now=Date.now(),item=v(1,{topic:'Finance/Macroeconomics',rank:3}),state=E.cleanState({cache:{random:{time:now,items:[item,v(2,{topic:5,rank:-1})]}}},now);
   assert.equal(state.cache.random.items[0].topic,item.topic);assert.equal(state.cache.random.items[0].rank,3);assert(!('topic' in state.cache.random.items[1])&&!('rank' in state.cache.random.items[1]));
 });
-test('one acquisition supplies several batches without more requests',async()=>{
-  const s=E.categorySettings(base,'Finance'),rng=seeded(5),{out}=await acquire(s,{rng});const seen=new Set();let shown=[];
-  for(let batch=0;batch<3;batch++){const {items}=E.mix(out,s,seen,new Set(),rng,{allowRecent:false,previous:shown});assert(items.length>=20,'batch '+batch+': '+items.length);for(const x of items){assert(!seen.has(x.id));seen.add(x.id);}shown=[...shown,...items];}
+test('unused videos supply the next batch without a request',async()=>{
+  const s=E.categorySettings(base,'Finance'),rng=seeded(5),{out}=await acquire(s,{rng}),first=E.mix(out,s,new Set(),new Set(),rng,{allowRecent:false}).items,ids=new Set(first.map(x=>x.id)),next=E.mix(out,s,ids,new Set(),rng,{allowRecent:false,previous:first}).items;
+  assert.equal(first.length,24);assert(next.length>=12);assert(next.every(x=>!ids.has(x.id)));assert(E.enough(out,s,new Set(),new Set()));
 });
 test('ranking a full set of pools is fast',()=>{
   const topic=i=>({topic:'Finance/'+i%6,rank:i%24,title:'A reasonably long title about subject '+i+' and more '+i*7}),src={subs:pool(1,160,topic),similar:pool(1000,160,topic),random:pool(2000,160,topic)},previous=pool(9000,192,topic);
@@ -123,7 +124,7 @@ test('cards that arrive one page at a time still give varied rows',()=>{
   for(const seed of SEEDS){
     const rng=seeded(seed),load=(s,pages)=>{const out={subs:[],similar:[],random:[]},slots=E.progressiveSlots(s,rng);for(const [k,items] of pages){out[k].push(...items);E.placeSlots(slots,E.progressivePick(out,s,k,slots,new Set(),rng));}E.placeSlots(slots,E.mix(out,s,new Set(),new Set(),rng,{locked:slots.map(x=>x.item).filter(Boolean)}).items,true);return rows(slots);};
     const page=(start,topic)=>pool(start,20,rank=>({topic,rank}));
-    for(const row of load(E.categorySettings(base,'Finance'),[0,1,2,3].map(i=>['random',page(1000*(i+1),'Finance/'+i)])))assert(most(row,x=>x.topic)<=2);
+    for(const row of load(E.categorySettings(base,'Finance'),[0,1].map(i=>['random',page(1000*(i+1),'Finance/'+i)])))assert(most(row,x=>x.topic)<=3);
     for(const row of load(base,[['subs',pool(1,40)],['random',page(1000,'Art/A')],['similar',page(3000,'seed:a')],['random',page(2000,'Art/B')],['similar',page(4000,'seed:b')]])){assert(most(row,x=>x.src)<=3);assert(most(row,x=>x.topic)<=2);}
   }
 });

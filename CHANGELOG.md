@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.7.1 — Fewer requests, calmer limits
+- Share one request budget between all YouTube tabs: at most 10 in a minute, 30 in ten minutes and 90 in an hour. YouTube does not publish its limits, so these are cautious guesses.
+- Request much less: a new feed needs about three pages instead of five, and a second tab uses what the first one loaded. Videos found by searches are reused for up to six hours.
+- Collect topics gradually. A new feed starts with two searches, and later requests add more.
+- Wait briefly when topics or settings change quickly, and load only the last choice.
+- Load nothing in a background tab until you look at it, and prepare the next batch only when saved videos cannot fill most of it.
+- Recognize YouTube's "unusual traffic" page even when it arrives as a normal page, and respect the waiting time YouTube gives.
+- After a limit, pause every tab for 5 minutes, then longer after each further limit, up to 4 hours. The pause survives a restart. Mix Feed never retries by itself.
+- Keep the feed on screen when a topic, setting or refresh cannot be loaded.
+- Add an empty state with the remaining time and a retry button, hide Load more when there are no videos, and disable buttons that cannot work during a pause.
+- Add a button that shows YouTube's own homepage during a pause.
+- Fix Load more adding nothing when the saved videos only repeated titles already on screen.
+- No new permissions. Tested with a local stand-in for YouTube. Live verification of this version is pending.
+
 ## 1.7.0 — Lasting preferences
 Phase 2 of the [recommendation upgrade](docs/upgrade-plan.md).
 - Add lasting feedback to the video menu: I like this, Less like this, Favourite channel, Not interested in this topic, and Why this video? Each choice has Undo.

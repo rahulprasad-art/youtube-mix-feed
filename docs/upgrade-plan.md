@@ -8,6 +8,7 @@ Each phase is finished and checked before the next one starts.
 | --- | --- | --- |
 | 1 | Ranking, subtopics, diversity, duplicate prevention | Done in 1.6.0 |
 | 2 | Lasting feedback, topic and creator preferences, recommendation memory, adjacent discovery | Done in 1.7.0 |
+| 2b | Request budget, cooldowns, empty and paused states | Done in 1.7.1 |
 | 3 | Presets, navigation, Fresh feed, cards, homepage filters | Next |
 | 4 | Popup redesign, preference and category management, onboarding | Planned |
 | 5 | Profiling, Firefox compatibility, accessibility, privacy review | Planned |
@@ -19,12 +20,14 @@ Each phase is finished and checked before the next one starts.
 | Topic catalogue, search planning | `extension/topics.js` | `planSearch()` rotates categories, subtopics and searches |
 | Scoring, diversity, ordering | `extension/ranking.js` | `WEIGHTS`, `DIVERSITY`, `score()`, `compose()`, `arrange()` |
 | Feedback records, taste, memory | `extension/preferences.js` | `change()`, `taste()`, `addShown()`, `shownWithin()` |
+| Request budget, cooldowns, limit detection | `extension/network.js` | `permit()`, `onLimit()`, `isChallenge()`, `retryAfterMs()` |
 | Settings, blocks, quotas, caches, acquisition | `extension/engine.js` | `mix()` filters, then calls `compose()` |
 | Page parsing, requests, rendering | `extension/content.js` | `parseRenderer()`, `fill()`, `card()` |
-| Per-tab session state | `extension/background.js` | `claim`, `save`, `position`, `reset` |
+| Per-tab session state, pools shared by tabs | `extension/background.js` | `claim`, `save`, `position`, `reset` |
+| Permission for every request | `extension/background.js` | `permit`, `network` |
 | Per-account profiles, upgrade step | `extension/background.js` | `feedback`, `shown`, `opened`, and the popup's `profiles`, `edit`, `forget`, `delete`, `adopt` |
 
-`topics.js`, `ranking.js`, `preferences.js` and `engine.js` use no DOM, network or storage, and run directly in the tests.
+`topics.js`, `ranking.js`, `preferences.js`, `network.js` and `engine.js` use no DOM, network or storage, and run directly in the tests.
 
 ## Phase 1: what changed
 
@@ -48,6 +51,26 @@ A video's topic means "found by this search". Videos from subscriptions have no 
 
 In a simulated month of daily use, liking one topic raised it from 0% to 19% of discovery videos. Discovery covered 44 topics instead of 50, with no extra requests. Remembering recommendations cut repeats from 2.2% to 0%.
 
+## Phase 2b: request policy
+
+- **One gate.** A page asks the background script before every request. The budget and cooldowns therefore hold for all tabs together. New features must use the same gate.
+- **Budget.** 10 requests a minute, 30 in ten minutes, 90 an hour. Work nobody asked for may use only half. YouTube publishes no limits, so these are estimates to adjust with experience.
+- **Limits.** Status 429, 403 or 503, a redirect, or an "unusual traffic" page of any status starts a cooldown of 5, 15, 30, 60, 120, then 240 minutes, or longer if Retry-After says so. Afterwards one request tests the connection before others may follow. Nothing retries by itself.
+- **Order.** A new feed loads the subscription list and one search, then one related page, and then at most one more page per source. Load more uses saved videos first and adds one page at a time.
+- **Enough.** Saved videos are enough when they can fill two thirds of a batch. Load more judges this by the batch the mix would really show.
+
+Requests on a local stand-in for YouTube, with default settings. The counts were the same in three runs:
+
+| Journey | 1.7.0 | 1.7.1 |
+| --- | ---: | ---: |
+| Open the homepage | 5 | 3 |
+| Reload, or return from a video | 0 | 0 |
+| Open a second tab | 5 | 0 |
+| Refresh | 5 | 2 |
+| Three times Load more | 4 | 1 |
+| Click through five topics quickly | 20 | 2 |
+| Open one more topic | 4 | 1–2 |
+
 ## Phases 3 to 5: plan
 
 - **Presets** write the existing source weights and do not add a second engine.
@@ -61,7 +84,7 @@ In a simulated month of daily use, liking one topic raised it from 0% to 19% of 
 | --- | --- |
 | **Account isolation.** The only local account hint is the profile picture. It changes when the picture changes, and is missing for some accounts. | A new picture starts an empty profile, and the user can move the old one. Without a hint, nothing is saved. |
 | **Privacy.** Lasting preferences reveal interests. | Local only, viewable and erasable. Opening a video is never treated as liking it. |
-| **Request volume.** More topics need more searches at first. | At most four pages at a time and four per source. Unused videos supply later batches. |
+| **Request limits.** YouTube blocks a connection that requests too much, and publishes no numbers. | The request policy above. A paused feed stays usable, and YouTube's own homepage is one click away. |
 | **YouTube format changes.** Page data is undocumented. | Unknown values are neutral. YouTube's own feed stays available. |
 | **Shorts.** They are skipped only because their format is not parsed. | Add an explicit filter and a test in Phase 3. |
 | **Language.** Searches are in English, while YouTube may translate titles and dates. | Dates are read in the page language. Language preferences come in Phase 3. |

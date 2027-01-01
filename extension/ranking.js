@@ -109,11 +109,11 @@
   }
 
   // --- Diversity ----------------------------------------------------------
-  /* Pages to request for a quota, and how many cards one topic may supply.
-   * These belong together: the cap is reachable with the pages requested. */
-  const searchPages = quota => quota < 4 ? 1 : quota <= 8 ? 2 : quota <= 16 ? 3 : 4;
-  const relatedPages = quota => quota < 6 ? 1 : quota <= 14 ? 2 : 3;
-  const topicCap = (source, quota) => source === 'subs' ? Infinity : Math.max(2, Math.ceil(quota / (source === 'random' ? searchPages : relatedPages)(quota)) + 1);
+  /* Different searches wanted for a quota, and how many cards one topic may
+   * supply. Requests are scarce, so a first feed uses few topics. Saved videos
+   * from earlier pages add more, and the cap tightens as they do. */
+  const searchPages = quota => quota < 10 ? 1 : 2;
+  const topicCap = (source, quota, available = 1) => source === 'subs' ? Infinity : Math.max(2, Math.ceil(quota / Math.max(source === 'random' ? searchPages(quota) : 1, Math.min(4, available))) + 1);
 
   /* Fill a batch from ranked pools.
    *   pools     {source: [video]}, already filtered by blocks and exclusions
@@ -157,7 +157,7 @@
         return true;
       }
     }
-    const limits = source => caps[source] ?? topicCap(source, target[source]);
+    const limits = source => caps[source] ?? topicCap(source, target[source], new Set((pools[source] || []).map(v => v.topic)).size);
     const stages = strict ? [s => [DIVERSITY.channelCap, limits(s)]]
       : [s => [DIVERSITY.channelCap, limits(s)], () => [DIVERSITY.channelCap, Infinity], () => [Infinity, Infinity]];
     for (const [repeat, disliked] of allowRecent ? [[false, false], [true, false], [true, true]] : [[false, false]]) {
@@ -188,7 +188,7 @@
     return out;
   }
 
-  const api = {SOURCES, WEIGHTS, DIVERSITY, TASTE, ageDays, titleTokens, nearDuplicate, rankingContext, score, searchPages, relatedPages, topicCap, compose, arrange};
+  const api = {SOURCES, WEIGHTS, DIVERSITY, TASTE, ageDays, titleTokens, nearDuplicate, rankingContext, score, searchPages, topicCap, compose, arrange};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else globalThis.MixFeedRanking = api;
 })();

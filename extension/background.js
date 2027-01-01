@@ -4,8 +4,10 @@
  * A new fill claims the tab and invalidates old writes.
  * No network requests are made here. */
 'use strict';
-const api=browser, E=globalThis.MixFeedEngine, P=globalThis.MixFeedPreferences;
-const prefix='mixfeed:tab:';
+const api=browser, E=globalThis.MixFeedEngine, P=globalThis.MixFeedPreferences, N=globalThis.MixFeedNetwork;
+/* Saved candidate videos belong to an account, so its tabs share them instead of
+ * each requesting their own. Like all session state they are kept in memory only. */
+const prefix='mixfeed:tab:', POOL='mixfeed:pool:', MAX_POOLS=4;
 let barrier=Promise.resolve();
 const queues=new Map();
 function serialTab(id,fn){
@@ -19,11 +21,48 @@ function serialAll(fn){
 }
 async function clearAll(useHistory){
   const all=await api.storage.session.get(null);
-  const keys=Object.keys(all).filter(k=>k.startsWith(prefix)&&(useHistory===undefined||all[k].useHistory!==useHistory));
+  const keys=Object.keys(all).filter(k=>(k.startsWith(prefix)||k.startsWith(POOL))&&(useHistory===undefined||all[k].useHistory!==useHistory));
   if(keys.length)await api.storage.session.remove(keys);
 }
 function fromYouTube(sender){
   try{return sender.id===api.runtime.id&&Number.isInteger(sender.tab?.id)&&sender.tab.id>=0&&sender.frameId===0&&new URL(sender.url).origin==='https://www.youtube.com';}catch{return false;}
+}
+let poolQueue=Promise.resolve();
+function serialPools(fn){const job=poolQueue.then(fn);poolQueue=job.catch(()=>{});return job;}
+async function readPool(account,useHistory){
+  const saved=(await api.storage.session.get(POOL+account))[POOL+account];
+  return saved?.useHistory===useHistory?saved:{};
+}
+// What another tab saved in the meantime is kept.
+function writePool(account,useHistory,state){
+  return serialPools(async()=>{
+    const saved=await readPool(account,useHistory),join=(a=[],b=[])=>[...new Set([...a.filter(x=>!b.includes(x)),...b])];
+    const merged=E.cleanState({cache:E.mergePools(saved.cache,state.cache),topics:join(saved.topics,state.topics),seeds:join(saved.seeds,state.seeds),likedSeeds:join(saved.likedSeeds,state.likedSeeds)},Date.now(),useHistory);
+    const all=await api.storage.session.get(null),others=Object.keys(all).filter(k=>k.startsWith(POOL)&&k!==POOL+account).sort((a,b)=>(all[b].time||0)-(all[a].time||0));
+    if(others.length>=MAX_POOLS)await api.storage.session.remove(others.slice(MAX_POOLS-1));
+    await api.storage.session.set({[POOL+account]:{useHistory,time:Date.now(),cache:merged.cache,topics:merged.topics,seeds:merged.seeds,likedSeeds:merged.likedSeeds}});
+  });
+}
+const withoutPool=state=>({...state,cache:{},topics:[],seeds:[],likedSeeds:[]});
+/* Every request to YouTube needs permission from here, so the budget and cooldowns
+ * hold for all tabs together. Cooldowns are saved, and outlast a restart. Tabs see
+ * changes to the saved record and update what they show. */
+const COOLDOWN='mixfeed:network', REQUESTS='mixfeed:requests';
+let networkQueue=Promise.resolve();
+function serialNetwork(fn){const job=networkQueue.then(fn);networkQueue=job.catch(()=>{});return job;}
+function fromNetwork(message){
+  return serialNetwork(async()=>{
+    const saved=(await api.storage.local.get(COOLDOWN))[COOLDOWN],requests=(await api.storage.session.get(REQUESTS))[REQUESTS],now=Date.now();
+    const before=N.clean({...saved,requests},now);let result={ok:true},state;
+    if(message.type==='permit'){
+      if((await api.storage.local.get({enabled:false})).enabled!==true)return {ok:false,reason:'off',wait:0};
+      ({state,...result}=N.permit(before,now,{background:message.background===true}));
+    }else state=message.outcome==='limited'?N.onLimit(before,now,message.retryAfter):N.onSuccess(before,now);
+    const pick=({until,strikes,at,probing,probe})=>({until,strikes,at,probing,probe});
+    if(JSON.stringify(pick(state))!==JSON.stringify(pick(before)))await api.storage.local.set({[COOLDOWN]:pick(state)});
+    if(state.requests.length!==before.requests.length)await api.storage.session.set({[REQUESTS]:state.requests});
+    return {...result,until:state.until};
+  });
 }
 /* One profile per YouTube account. The only hint is a hash of the profile picture,
  * so it is hashed again with a random value that exists only in this Firefox
@@ -130,6 +169,7 @@ api.runtime.onMessage.addListener((message,sender)=>{
   if(message?.type==='opened')return fromYouTube(sender)&&E.validId(message.id)?fromPage(message,sender):undefined;
   if(message?.type==='shown')return fromYouTube(sender)&&Array.isArray(message.ids)?fromPage(message,sender):undefined;
   if(message?.type==='feedback')return fromYouTube(sender)&&message.change&&typeof message.change==='object'?fromPage(message,sender):undefined;
+  if(message?.type==='permit'||message?.type==='network'&&['ok','limited'].includes(message.outcome))return fromYouTube(sender)?fromNetwork(message):undefined;
   if(!fromYouTube(sender)||!['claim','save','position','reset'].includes(message?.type)||typeof message.owner!=='string'||message.owner.length>80)return;
   return serialTab(sender.tab.id,async()=>{
     const key=prefix+sender.tab.id;
@@ -143,11 +183,14 @@ api.runtime.onMessage.addListener((message,sender)=>{
       :{ok:true};
     const stored=(await api.storage.session.get(key))[key];
     if(message.type==='claim'){
-      const state=E.cleanState(stored?.useHistory===config.useHistory&&stored.account===message.account?stored.state:undefined,Date.now(),config.useHistory);
+      // Wait for pages another tab is saving.
+      const pool=await serialPools(()=>readPool(message.account,config.useHistory));
+      const {cache,topics,seeds,likedSeeds}=pool,own=stored?.useHistory===config.useHistory&&stored.account===message.account?stored.state:{};
+      const state=E.cleanState({...own,cache,topics,seeds,likedSeeds},Date.now(),config.useHistory);
       state.category=E.categoryName(config,state.category);
       if(!E.viewMatches(state.view,E.categorySettings(config,state.category)))state.view=null;
       const id=await profileId(message.account);
-      await api.storage.session.set({[key]:{owner:message.owner,account:message.account,useHistory:config.useHistory,state}});
+      await api.storage.session.set({[key]:{owner:message.owner,account:message.account,useHistory:config.useHistory,state:withoutPool(state)}});
       // Wait for earlier feedback, so this page starts from the latest preferences.
       return {ok:true,state,profile:await serialProfiles(()=>readProfile(id))};
     }
@@ -162,7 +205,8 @@ api.runtime.onMessage.addListener((message,sender)=>{
     const state=E.cleanState(message.state,Date.now(),config.useHistory);
     state.category=E.categoryName(config,state.category);
     if(!E.viewMatches(state.view,E.categorySettings(config,state.category)))state.view=null;
-    await api.storage.session.set({[key]:{owner:message.owner,account:message.account,useHistory:config.useHistory,state}});
+    await writePool(message.account,config.useHistory,state);
+    await api.storage.session.set({[key]:{owner:message.owner,account:message.account,useHistory:config.useHistory,state:withoutPool(state)}});
     return {ok:true};
   });
 });

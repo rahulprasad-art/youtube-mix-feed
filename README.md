@@ -2,7 +2,7 @@
 
 **Your YouTube homepage, your choice.**
 
-![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.7.0-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
+![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.7.1-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
 
 Mix Feed is a Firefox extension that lets you decide what appears on your YouTube homepage. Instead of relying entirely on YouTube's default recommendations, create a custom mix of subscriptions, related videos and fresh discoveries.
 
@@ -22,7 +22,7 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 - **Ranked, varied picks:** Videos are ranked by relevance, freshness, your interests and new creators, then spread across topics and channels. View counts are not used.
 - **Fewer repeats:** Skip duplicates, near-identical titles and videos recommended in the last 30 days (adjustable).
 - **Shuffle, Refresh and Load more:** Explore additional videos without unnecessarily refetching cached results.
-- **Session caching:** Retain recommendations across navigation within the same tab.
+- **Few requests:** Saved videos are reused across navigation and tabs, and a shared budget limits how much is requested from YouTube.
 - **Optional homepage replacement:** Hide YouTube's original feed once Mix Feed loads.
 - **Light and dark mode:** Match YouTube's appearance.
 
@@ -30,7 +30,7 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 
 **Requirements:** Desktop Firefox 140 or newer. No API key, additional account or build step is required. A YouTube account is needed for subscription-based recommendations.
 
-Version 1.7.0 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
+Version 1.7.1 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
 
 ### Install from source (temporary)
 
@@ -59,7 +59,16 @@ Open the extension popup and enable Mix Feed. Adjust the three source sliders to
 
 Weights are relative and do not have to add up to 100. Actual proportions depend on available unique videos.
 
-**Shuffle** rearranges available candidates, **Refresh** fetches new candidates subject to a cooldown, and **Load more** appends additional recommendations when available. Mix Feed prepares the next batch as you near the end of the feed, so some videos may be requested that you never see.
+**Shuffle** rearranges saved videos without any request, **Refresh** fetches new ones, and **Load more** adds further videos, using saved ones first. Near the end of the feed, Mix Feed may request one page in advance if the saved videos cannot fill most of another batch.
+
+### When Mix Feed pauses
+
+Too many requests make YouTube show an "unusual traffic" check, so Mix Feed limits itself. All YouTube tabs together send at most 10 requests in a minute, 30 in ten minutes and 90 in an hour. A new feed normally takes about three.
+
+- **Mix Feed is pausing:** its own budget is used up, usually for less than a minute.
+- **YouTube is limiting requests:** YouTube refused a request. Mix Feed waits 5 minutes, and longer each time it happens again (15, 30 and 60 minutes, then 2 and 4 hours). After six hours without a limit it starts again at 5 minutes.
+
+During a pause your feed stays, saved videos still work, and nothing is requested until you ask. If YouTube keeps limiting you, open a YouTube search yourself and see whether YouTube asks you to confirm something.
 
 ### Teaching Mix Feed what you like
 
@@ -116,7 +125,8 @@ Mix Feed is disabled by default, and watch-history access is separately opt-in.
 - No developer-operated servers, analytics or third-party tracking.
 - Preferences, feedback, block lists and the IDs of videos recommended by or opened from Mix Feed are stored locally in Firefox.
 - Accounts are told apart by a one-way hash of the profile picture address, mixed with a random value kept only in your Firefox. Email addresses, account names and sign-in tokens are never read.
-- Candidate metadata and recent video IDs are kept in memory-only, per-tab session storage. Nonempty cached pools are reusable for 10 minutes; recent recommendation IDs are retained for reuse avoidance for up to one hour. Expired entries are pruned on access or save.
+- Found videos are kept in memory only and shared between tabs of the same account: subscription and watch-history lists for 30 minutes, search and related results for up to six hours. Without watch history, older ones may be used for up to 12 hours, for example during a pause. They are erased when Firefox closes, when Mix Feed is turned off, or when the watch-history setting changes.
+- The time and number of recent YouTube limits are saved so that a pause survives a restart.
 - When enabled, the extension makes additional requests directly to YouTube using your existing browser session, including cookies normally sent to YouTube. These requests may influence YouTube's own recommendations.
 
 See the [full privacy notice](extension/privacy.html) for details on data usage, retention and user controls.
@@ -129,9 +139,10 @@ The extension uses Firefox Manifest V3, plain JavaScript, HTML and CSS. There ar
 youtube-mix-feed/
 ├── extension/
 │   ├── manifest.json    # Firefox extension configuration
-│   ├── background.js    # Per-tab session state and per-account profiles
+│   ├── background.js    # Session state, shared saved videos, request permission, profiles
 │   ├── content.js       # YouTube integration and feed rendering
 │   ├── engine.js        # Settings, filters, acquisition and cache helpers
+│   ├── network.js       # Request budget, cooldowns and limit detection
 │   ├── ranking.js       # Scoring, diversity and ordering
 │   ├── topics.js        # Topic catalogue and search rotation
 │   ├── preferences.js   # Feedback, taste and recommendation memory
@@ -173,7 +184,7 @@ GitHub Actions runs JavaScript syntax checks, regression tests and manifest refe
 - Subscription-only feeds are finite until refreshed.
 - Accounts are recognized only by profile picture. Two accounts with the same picture share preferences.
 - "Not interested" covers topics Mix Feed searched for. It cannot know the topic of subscription or similar videos, so it only lowers those whose title names the topic.
-- YouTube sometimes limits requests after heavy use. Mix Feed then waits a minute.
+- YouTube may still limit requests, for example after heavy use by other programs or people on the same connection. See [When Mix Feed pauses](#when-mix-feed-pauses).
 - Firefox is the only supported browser at present.
 
 ## Feedback and contributions

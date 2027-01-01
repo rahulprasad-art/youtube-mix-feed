@@ -148,7 +148,7 @@ html[dark] #mixfeed {
 #mixfeed .mf-status { min-height: 20px; margin-bottom: 12px; }
 #mixfeed .mf-footer { display: flex; flex-direction: column; align-items: center; gap: 8px; margin-top: 24px; }
 #mixfeed .mf-more-status { min-height: 20px; font-size: 14px; color: var(--mf-text2); text-align: center; }
-#mixfeed button.mf-btn:disabled { opacity: .6 !important; cursor: wait; }
+#mixfeed button.mf-btn:disabled { opacity: .6 !important; cursor: default; }
 #mixfeed :focus-visible { outline: 2px solid #7764d8; outline-offset: 3px; }
 
 /* Keep loading placeholders the same size as the cards they replace. */
@@ -196,3 +196,12 @@ html[dark] #mixfeed {
 #mixfeed .mf-card a.mf-channel:hover { color:var(--mf-text); text-decoration:underline; }
 #mixfeed .mf-why { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:12px; }
 #mixfeed .mf-offer { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:0 0 12px; padding:10px 14px; border-radius:12px; background:var(--mf-chip); font-size:14px; }
+
+/* Empty and paused states. */
+#mixfeed [hidden], #mixfeed button.mf-btn[hidden] { display:none !important; }
+#mixfeed .mf-cooldown { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:8px 0 12px; padding:10px 14px; border-radius:12px; background:var(--mf-chip); font-size:14px; font-variant-numeric:tabular-nums; }
+#mixfeed .mf-empty { margin:16px 0 24px; padding:28px 20px; border-radius:12px; background:var(--mf-chip); text-align:center; font-size:14px; line-height:20px; }
+#mixfeed .mf-empty strong { font-size:18px; }
+#mixfeed .mf-empty p { margin:8px auto; max-width:520px; color:var(--mf-text2); }
+#mixfeed .mf-empty a { color:inherit; text-decoration:underline; }
+#mixfeed .mf-empty-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; margin:14px 0; }

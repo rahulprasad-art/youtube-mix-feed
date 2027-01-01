@@ -5,7 +5,7 @@ function fixture(beforeGet=async()=>{}){
   const clone=x=>structuredClone(x);
   const session={async get(k){await beforeGet(k);return clone(k===null?data:{[k]:data[k]});},async set(d){Object.assign(data,clone(d));},async remove(keys){for(const k of [].concat(keys))delete data[k];}};
   const browser={runtime:{id:'test',getURL:p=>'moz-extension://x/'+p,onInstalled:{addListener(fn){onInstalled=fn;}},onMessage:{addListener(fn){onMessage=fn;}}},storage:{session,local:{async get(k){return clone(typeof k==='string'||Array.isArray(k)?Object.fromEntries([].concat(k).filter(x=>x in config).map(x=>[x,config[x]])):{...k,...config});},async set(v){Object.assign(config,clone(v));},async remove(keys){for(const k of [].concat(keys))delete config[k];}},onChanged:{addListener(fn){onChange=fn;}}},tabs:{onRemoved:{addListener(fn){onRemoved=fn;}}}};
-  vm.runInNewContext(source,{browser,MixFeedEngine:E,MixFeedPreferences:P,crypto:webcrypto,TextEncoder,URL,Date,Promise});
+  vm.runInNewContext(source,{browser,MixFeedEngine:E,MixFeedPreferences:P,MixFeedNetwork:require('../extension/network'),crypto:webcrypto,TextEncoder,URL,Date,Promise});
   const send=(type,owner,tab=1,state={},useHistory=config.useHistory,account='guest',extra={})=>onMessage({type,owner,useHistory,state,account,...extra},{id:'test',tab:{id:tab},frameId:0,url:'https://www.youtube.com/'});
   return {install:()=>onInstalled({}),send,config,data,onMessage,onChange,onRemoved};
 }
@@ -23,7 +23,7 @@ test('account hint change clears previous view, cache and cooldowns',async()=>{c
 test('unknown account documents never share state',async()=>{const f=fixture(),a='unknown:11111111-1111-4111-8111-111111111111',b='unknown:22222222-2222-4222-8222-222222222222';await f.send('claim','first',1,{},false,a);await f.send('save','first',1,{view:view()},false,a);assert.equal((await f.send('claim','second',1,{},false,b)).state.view,null);});
 test('old view position updates cannot modify a replacement view',async()=>{const f=fixture();await f.send('claim','first');await f.send('save','first',1,{view:view('new')});assert.equal((await f.send('position','first',1,{},false,'guest',{viewId:'old',position:{y:1000}})).ok,false);assert.equal((await f.send('claim','next')).state.view.position.y,300);});
 test('view from old settings is discarded, cached pools survive',async()=>{const f=fixture();await f.send('claim','first');await f.send('save','first',1,{view:view(),cache:{subs:{time:Date.now(),items:[video]}}});f.config.total=32;const r=await f.send('claim','next');assert.equal(r.state.view,null);assert(r.state.cache.subs);});
-test('account reset clears state and invalidates previous owner',async()=>{const f=fixture();await f.send('claim','first');await f.send('save','first',1,{view:view()});assert.equal((await f.send('reset','stale')).ok,false);await f.send('reset','first');assert.equal(Object.keys(f.data).length,0);assert.equal((await f.send('save','first',1,{view:view()})).ok,false);});
+test('account reset clears state and invalidates previous owner',async()=>{const f=fixture();await f.send('claim','first');await f.send('save','first',1,{view:view()});assert.equal((await f.send('reset','stale')).ok,false);await f.send('reset','first');assert(!Object.keys(f.data).some(k=>k.startsWith('mixfeed:tab:')));assert.equal((await f.send('save','first',1,{view:view()})).ok,false);});
 
 test('a slow tab does not block another tab, but disable waits and purges both',async()=>{let release,entered;const gate=new Promise(r=>release=r),started=new Promise(r=>entered=r);let once=true;const f=fixture(async key=>{if(key==='mixfeed:tab:1'&&once){once=false;entered();await gate;}});const first=f.send('claim','a',1);await started;const other=await f.send('claim','b',2);assert(other.ok);f.config.enabled=false;const purge=f.onChange({enabled:{oldValue:true,newValue:false}},'local');const later=f.send('claim','c',2);release();await first;await purge;assert.equal((await later).ok,false);assert.deepEqual(Object.keys(f.data),[]);});
 
@@ -94,4 +94,20 @@ test('upgrading keeps every existing setting, list and consent choice',async()=>
 });
 test('turning Mix Feed off keeps preferences',async()=>{
   const f=fixture();await claim(f,avatar);await like(f,avatar);f.config.enabled=false;await f.onChange({enabled:{oldValue:true,newValue:false}},'local');assert.equal(Object.keys(f.data).length,0);assert.equal(profiles(f).length,1);
+});
+
+// --- Shared requests and saved videos -----------------------------------------
+const N=require('../extension/network'),tab=n=>({...page,tab:{id:n}});
+test('one budget and one cooldown cover all tabs, and survive a restart',async()=>{
+  const f=fixture(),permit=(n,background=false)=>ask(f,{type:'permit',background},tab(n));
+  const answers=await Promise.all(Array.from({length:14},(_,i)=>permit(1+i%4)));assert.equal(answers.filter(x=>x.ok).length,10);assert.equal(answers.at(-1).reason,'budget');
+  const limit=await Promise.all([1,2].map(n=>ask(f,{type:'network',outcome:'limited',retryAfter:0},tab(n))));assert.equal(limit[0].until,limit[1].until);assert.equal(f.config['mixfeed:network'].strikes,1);assert.equal((await permit(3)).reason,'cooldown');
+  for(const k of Object.keys(f.data))delete f.data[k];assert.equal((await permit(1)).reason,'cooldown','kept after a restart');assert(!JSON.stringify(f.config['mixfeed:network']).includes('http'));
+  f.config.enabled=false;assert.equal((await permit(1)).ok,false);assert.equal(ask(f,{type:'permit'},{...page,url:'https://example.com/'}),undefined);assert.equal(ask(f,{type:'network',outcome:'other'}),undefined);
+});
+test('tabs of one account share saved videos; other accounts do not see them',async()=>{
+  const f=fixture(),pool=(id,t=Date.now())=>({random:{time:t,items:[{...video,id}]}});
+  await claim(f,avatar,'a',1);await claim(f,avatar,'b',2);await f.send('save','a',1,{cache:pool('aaaaaaaaaaa'),topics:['q1']},false,avatar);await f.send('save','b',2,{cache:pool('bbbbbbbbbbb'),topics:['q2'],view:view()},false,avatar);
+  const third=(await claim(f,avatar,'c',3)).state;assert.deepEqual([...third.cache.random.items].map(x=>x.id).sort(),['aaaaaaaaaaa','bbbbbbbbbbb']);assert.deepEqual([...third.topics],['q1','q2']);assert.equal(third.view,null);assert.equal(third.recent.length,0);
+  assert.equal((await claim(f,otherAvatar,'d',4)).state.cache.random,undefined);await f.onRemoved(1);await f.onRemoved(2);assert((await claim(f,avatar,'e',5)).state.cache.random,'kept after the tabs close');
 });

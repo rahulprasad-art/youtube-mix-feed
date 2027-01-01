@@ -20,7 +20,7 @@ test('subscription picks stay in newest band if enough recent uploads',()=>{cons
 test('fresh alternate sources beat repeated videos even if quotas are missed',()=>{const s={...base,total:8,subsPct:50,similarPct:50,randomPct:0};const r=E.mix({subs:pool(1,4),similar:pool(100,20)},s,new Set(),new Set(pool(1,4).map(x=>x.id)));assert.equal(r.counts.similar,8);assert.equal(r.counts.subs,0);});
 test('strict fresh mode allows a partial result',()=>{const r=E.mix({subs:[v(1)]},{...base,subsPct:100,similarPct:0,randomPct:0},new Set(),new Set([v(1).id]),Math.random,{allowRecent:false});assert.equal(r.items.length,0);});
 test('new lockup duration badge extracted without matching unrelated metadata',()=>{assert.equal(E.thumbnailDuration({thumbnail:{badges:[{thumbnailBadgeViewModel:{text:' 1:02:03 '}}]},text:'9:59'}),'1:02:03');assert.equal(E.thumbnailDuration({thumbnail:{text:'3:22'},badge:{text:'99:99'}}),'');assert.equal(E.thumbnailDuration({badge:{text:{content:'LIVE'}}}),'LIVE');});
-test('cache TTL and short empty TTL',()=>{const now=1000000;assert(E.cacheFresh({time:now-E.TTL+1,items:[v(1)]},now));assert(!E.cacheFresh({time:now-E.TTL,items:[v(1)]},now));assert(E.cacheFresh({time:now-E.EMPTY_TTL+1,items:[]},now));assert(!E.cacheFresh({time:now-E.EMPTY_TTL,items:[]},now));});
+test('lists expire sooner than search results, and empty results soonest',()=>{const now=1e9;for(const [key,ttl] of [['subs',E.TTL],['history',E.TTL],['similar',E.POOL_TTL],['random:category:x',E.POOL_TTL]]){assert(E.cacheFresh({time:now-ttl+1,items:[v(1)]},key,now),key);assert(!E.cacheFresh({time:now-ttl,items:[v(1)]},key,now),key);assert(!E.cacheFresh({time:now-E.EMPTY_TTL,items:[]},key,now));}});
 test('session state prunes expired cache and recent IDs and strips raw history metadata',()=>{const now=5000000;const state=E.cleanState({cache:{subs:{time:now-E.TTL,items:[v(1)]},history:{time:now-1,items:[v(2)]}},recent:[[v(1).id,now-E.RECENT_TTL],[v(2).id,now-1]],seeds:[v(2).id,v(3).id]},now,true);assert.equal(state.cache.subs,undefined);assert.deepEqual(state.cache.history.items,[{id:v(2).id}]);assert.deepEqual(state.recent,[[v(2).id,now-1]]);assert.deepEqual(state.seeds,[v(2).id]);assert.equal(E.cleanState(state,now,false).cache.history,undefined);});
 test('session snapshot has bounded pools and recent IDs',()=>{const now=5000000;const state=E.cleanState({cache:{subs:{time:now,items:pool(1,200)}},recent:pool(1,600).map(x=>[x.id,now])},now);assert.equal(state.cache.subs.items.length,160);assert.equal(state.recent.length,500);});
 
@@ -104,9 +104,13 @@ test('channel IDs come only from valid channel links',()=>{
   const id='UC'+'a'.repeat(22);
   assert.equal(E.findChannelId({runs:[{navigationEndpoint:{browseEndpoint:{browseId:id}}}]}),id);assert.equal(E.findChannelId({browseEndpoint:{browseId:'FEhistory'}}),'');assert.equal(E.channelId('UC"><script>'),'');
 });
-test('a large discovery quota requests its pages together and keeps both',async()=>{
+test('a large discovery quota is searched one page at a time, and stops when it has enough topics',async()=>{
   const s=E.categorySettings(base,'Gaming'),waiting=[];let n=0;
   const done=E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>new Promise(r=>{const start=++n*100;waiting.push(()=>r(pool(start,20)));}),readRelated:()=>assert.fail('not needed'),nextSearch:()=>({query:'q'+n,topic:'Gaming/T'+n,category:'Gaming',interest:''}),limited:()=>false});
-  await new Promise(r=>setTimeout(r,5));assert.equal(waiting.length,4);for(const i of [1,0,3,2]){waiting[i]();await new Promise(r=>setTimeout(r,2));}
-  const {out}=await done;assert.equal(n,4);assert.equal(out.random.length,80);
+  for(let i=0;i<2;i++){await new Promise(r=>setTimeout(r,5));assert.equal(waiting.length,i+1);waiting[i]();}
+  const {out}=await done;assert.equal(n,2);assert.equal(out.random.length,40);assert.equal(new Set(out.random.map(x=>x.topic)).size,2);
+});
+test('two tabs of one account keep what both have saved',()=>{
+  const now=Date.now(),a={subs:{time:now-5,items:pool(1,5)},random:{time:now-5,items:pool(100,5)}},b={subs:{time:now,items:pool(11,5)},random:{time:now,items:pool(103,5)}},m=E.mergePools(a,b);
+  assert.deepEqual(m.subs,b.subs);assert.deepEqual(m.random.items.map(x=>x.id),[...pool(103,5),...pool(100,3)].map(x=>x.id));assert.deepEqual(E.mergePools(b,a).subs,b.subs);assert.deepEqual(E.mergePools(undefined,a),a);
 });
