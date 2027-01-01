@@ -90,3 +90,36 @@ test('length limits are part of the saved feed key; default keys are unchanged',
   const view=E.cleanView({id:'x',key:E.viewKey(s),time:now,items:[{...v(1),src:'random'}]},now);
   assert(E.viewMatches(view,s,now));assert(!E.viewMatches(view,{...s,minMinutes:10},now));
 });
+test('opened videos are skipped by default, optional, validated and bounded',()=>{
+  const r=raw=>E.mix({subs:[v(1),v(2)],similar:[],random:[],history:[]},{...base,openedVideos:[v(1).id],...raw}).items.map(x=>x.id).sort();
+  assert.deepEqual(r(),[v(2).id]);assert.deepEqual(r({skipOpened:false}),[v(1).id,v(2).id]);
+  const many=E.settings({openedVideos:['bad',...pool(1,E.MAX_OPENED+3).map(x=>x.id)]}).openedVideos;assert.equal(many.length,E.MAX_OPENED);assert.equal(many.at(-1),v(E.MAX_OPENED+3).id);
+  assert.equal(E.blockFilter(E.settings({openedVideos:[v(1).id]}))(v(1)),false);
+});
+test('More like this needs only related videos and keeps its own pool',()=>{
+  const s=E.categorySettings({...base,customCategories:['like:'+v(9).id]},'like:'+v(9).id);
+  assert.deepEqual(E.weights(s),{subs:0,similar:100,random:0});assert.deepEqual(E.neededSources(s),['similar']);assert.deepEqual(s.customCategories,[]);
+  const cache=new Map();E.scopedCache(cache,s).set('similar',{time:5,items:[v(1)]});assert.equal(cache.has('similar'),false);
+  assert.equal(Object.keys(E.cleanState({cache:Object.fromEntries(cache)},6).cache).length,1);
+  assert.equal(E.categorySettings(base,'like:bad').category,'All');
+});
+test('More like this widens through related videos without showing the original',async()=>{
+  const s=E.categorySettings({...base,total:24},'like:'+v(9).id),visited=[];
+  const {out}=await E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>assert.fail('no other source'),readRelated:async id=>{visited.push(id);return [v(9),...pool(visited.length*20,10)];},discoveryQueries:()=>[],limited:()=>false});
+  assert.equal(visited[0],v(9).id);assert(visited.length>1);assert(!out.similar.some(x=>x.id===v(9).id));assert.match(out.similar.at(-1).why+out.similar[0].why,/Because of “Video \d+”/);
+});
+test('channel IDs come only from valid channel links',()=>{
+  const id='UC'+'a'.repeat(22);
+  assert.equal(E.findChannelId({runs:[{navigationEndpoint:{browseEndpoint:{browseId:id}}}]}),id);assert.equal(E.findChannelId({browseEndpoint:{browseId:'FEhistory'}}),'');assert.equal(E.channelId('UC"><script>'),'');
+});
+test('searches are traced back to the interest that caused them',()=>{
+  const s=E.settings({interests:['Science','Cars'],customCategories:['Cars']});
+  assert.equal(E.queryInterest(s,'astronomy explained'),'Science');assert.equal(E.queryInterest(s,'Cars documentary'),'Cars');assert.equal(E.queryInterest(s,'bonsai'),'');
+});
+
+test('a large discovery quota requests its pages together and keeps both',async()=>{
+  const s=E.categorySettings(base,'Gaming'),waiting=[];let n=0;
+  const done=E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>new Promise(r=>{const start=++n*100;waiting.push(()=>r(pool(start,20)));}),readRelated:()=>assert.fail('not needed'),discoveryQueries:()=>['q'],limited:()=>false});
+  await new Promise(r=>setTimeout(r,5));assert.equal(waiting.length,2);waiting[1]();await new Promise(r=>setTimeout(r,5));waiting[0]();
+  const {out}=await done;assert.equal(n,2);assert.equal(out.random.length,40);
+});

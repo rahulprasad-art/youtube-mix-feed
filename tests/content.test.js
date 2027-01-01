@@ -21,10 +21,10 @@ class FakeNode{
   querySelectorAll(sel){const out=[];for(const c of this.children){if(c.match(sel))out.push(c);out.push(...c.querySelectorAll(sel));}return out;}
   querySelector(sel){return this.querySelectorAll(sel)[0]||null;}
 }
-function harness({mount=false,holdRelated=false,useHistory=false,enabled=true,knownAccount=true,initialState={},holdSubs=false,overlap=false,extraSettings={}}={}){
+function harness({mount=false,holdRelated=false,useHistory=false,enabled=true,knownAccount=true,initialState={},holdSubs=false,overlap=false,unique=false,extraSettings={}}={}){
   const root=new FakeNode('html');root.root=true;const app=new FakeNode('ytd-app');root.append(app);const parent=new FakeNode('home-parent');app.append(parent);const grid=new FakeNode('grid');if(mount)parent.append(grid);
   let observer,rateLimit=false,failSave=false,now=Date.now(),state=structuredClone(initialState),releaseRelated,relatedStarted=false,requests=[],logs=[],messages=[],releaseSubs;let gate=new Promise(r=>releaseRelated=r);const subsGate=new Promise(r=>releaseSubs=r);
-  const settings={enabled,useHistory,...extraSettings},listeners=[];const change=async values=>{const changes=Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{oldValue:settings[k],newValue}]));Object.assign(settings,structuredClone(values));for(const fn of listeners)fn(changes,'local');};const win=new FakeNode('window');win.scrollY=0;win.scrollTo=()=>{};
+  const settings={enabled,useHistory,...extraSettings},listeners=[];const change=async values=>{const changes=Object.fromEntries(Object.entries(values).map(([k,newValue])=>[k,{oldValue:settings[k],newValue}]));Object.assign(settings,structuredClone(values));for(const fn of listeners)fn(changes,'local');};const win=new FakeNode('window');win.scrollY=0;win.innerHeight=800;win.scrollTo=()=>{};
   const doc=new FakeNode('document');doc.documentElement=root;doc.hidden=false;doc.createElement=t=>new FakeNode(t);doc.createTextNode=t=>{const n=new FakeNode();n.textContent=t;return n;};
   const masthead={querySelector:s=>s==='#avatar-btn img'||!knownAccount?null:{}};
   doc.querySelector=s=>s==='ytd-app'?app:s==='ytd-masthead'?masthead:s.startsWith('ytd-browse')?(grid.isConnected?grid:null):root.querySelector(s);
@@ -35,13 +35,14 @@ function harness({mount=false,holdRelated=false,useHistory=false,enabled=true,kn
     else if(u.pathname==='/feed/subscriptions'){if(holdSubs)await subsGate;data={contents:renderers(1,40)};}
     else if(u.pathname==='/feed/history')data={contents:renderers(900,40)};
     else data={contents:renderers(overlap?1:200,40)};
+    if(unique)data=u.pathname==='/watch'?{contents:{twoColumnWatchNextResults:{secondaryResults:renderers(requests.length*100+5000,20)}}}:{contents:renderers(requests.length*100+5000,20)};
     const html='var ytInitialData = '+JSON.stringify(data)+';';return {ok:true,headers:{get:()=>null},text:async()=>html};
   };
   class DateMock extends Date{static now(){return now;}}
   const location={pathname:'/'};
   const ctx=vm.createContext({document:doc,window:win,Node:FakeNode,browser,location,crypto:webcrypto,Date:DateMock,URL,TextEncoder,AbortController,performance,fetch,console:{debug:(...args)=>logs.push(args[1])},setTimeout,clearTimeout,requestAnimationFrame:fn=>setTimeout(fn,0),cancelAnimationFrame:clearTimeout,MutationObserver:class{constructor(cb){observer=cb;}observe(){}disconnect(){}}});
   for(const script of scripts)vm.runInContext(script,ctx);
-  return {requests,logs,messages,rateLimit:on=>{rateLimit=on;},failSaves:()=>{failSave=true;},settings,change,now:()=>now,releaseRelated:()=>releaseRelated(),releaseSubs,holdRelated:()=>{holdRelated=true;relatedStarted=false;gate=new Promise(r=>releaseRelated=r);},recognize:()=>{knownAccount=true;observer();},relatedStarted:()=>relatedStarted,attach:()=>{parent.append(grid);observer();},moveGridBeforeBox:()=>{parent.insertBefore(grid,root.querySelector('#mixfeed'));observer();},isBoxBeforeGrid:()=>grid.previousElementSibling===root.querySelector('#mixfeed'),box:()=>root.querySelector('#mixfeed'),cards:()=>root.querySelectorAll('.mf-card'),state:()=>state,advance:ms=>{now+=ms;},close:()=>{location.pathname='/watch';doc.emit('yt-navigate-start');win.emit('pagehide');}};
+  return {requests,logs,messages,rateLimit:on=>{rateLimit=on;},failSaves:()=>{failSave=true;},settings,change,scroll:()=>win.emit('scroll'),now:()=>now,releaseRelated:()=>releaseRelated(),releaseSubs,holdRelated:()=>{holdRelated=true;relatedStarted=false;gate=new Promise(r=>releaseRelated=r);},recognize:()=>{knownAccount=true;observer();},relatedStarted:()=>relatedStarted,attach:()=>{parent.append(grid);observer();},moveGridBeforeBox:()=>{parent.insertBefore(grid,root.querySelector('#mixfeed'));observer();},isBoxBeforeGrid:()=>grid.previousElementSibling===root.querySelector('#mixfeed'),box:()=>root.querySelector('#mixfeed'),cards:()=>root.querySelectorAll('.mf-card'),state:()=>state,advance:ms=>{now+=ms;},close:()=>{location.pathname='/watch';doc.emit('yt-navigate-start');win.emit('pagehide');}};
 }
 test('content script fetches before grid mount and paints independent sources before related completes',async()=>{
   const f=harness({holdRelated:true});try{
@@ -184,4 +185,64 @@ test('a saved feed is restored without videos blocked since',async()=>{
   const f=harness({mount:true,extraSettings:{hiddenVideos:[{id:items[4].id,title:''}]},initialState:{view:{id:'old',key:'40:35:25:24:0',time:Date.now()-1000,items,position:{y:0}}}});try{
     await wait(()=>f.logs.some(m=>m.restoredView));assert.deepEqual(ids(f),items.filter((_,i)=>i!==4).map(v=>v.id));
   }finally{f.close();}
+});
+const textOf=n=>n.textContent+n.children.map(textOf).join('');
+test('More like this opens a feed from one video, survives a reload, and All returns to the mix',async()=>{
+  const f=harness({mount:true});let saved;try{
+    await wait(()=>f.logs.length===1);const id=ids(f)[2],title=textOf(f.cards()[2].querySelector('.mf-title')),sent=f.requests.length;
+    openCard(f,2)('like').emit('click');await wait(()=>f.logs.length===2);
+    assert(f.requests.slice(sent).every(p=>p==='/watch'));assert.equal(f.cards().length,24);assert(!ids(f).includes(id));
+    assert.equal(f.state().category,'like:'+id);assert.deepEqual(f.state().like,{id,title});assert(textOf(chip(f,'like:'+id)).includes(title));assert.equal(chip(f,'like:'+id).attrs['aria-pressed'],'true');
+    saved=structuredClone(f.state());
+    chip(f,'All').emit('click');await wait(()=>f.logs.length===3);assert.equal(chip(f,'like:'+id),undefined);assert.equal(f.state().category,'All');
+  }finally{f.close();}
+  const g=harness({mount:true,initialState:saved});try{
+    await wait(()=>g.logs.some(m=>m.restoredView));assert.deepEqual(ids(g),saved.view.items.map(v=>v.id));assert(textOf(chip(g,saved.category)).includes(saved.like.title));
+  }finally{g.close();}
+});
+test('cards explain similar and discovery picks',async()=>{
+  const f=harness({mount:true});try{
+    await wait(()=>f.logs.length===1);
+    for(const item of f.state().view.items){const el=f.cards().find(c=>c.dataset.videoId===item.id),why=el.querySelector('.mf-why');
+      if(item.src==='subs')assert.equal(why,null);else assert.match(textOf(why),item.src==='similar'?/^Because of “Video \d+”$/:/^From the search “.+”$/);}
+  }finally{f.close();}
+});
+test('opening a video is reported once and does not rebuild the feed',async()=>{
+  const f=harness({mount:true});try{
+    await wait(()=>f.logs.length===1);const el=f.cards()[1],target={closest:s=>s==='.mf-video'?el.querySelector('.mf-video'):el},opened=()=>f.messages.filter(m=>m.type==='opened');
+    f.box().emit('click',{button:0,target});f.box().emit('auxclick',{button:1,target});f.box().emit('auxclick',{button:2,target});
+    assert.deepEqual(opened().map(m=>m.id),[el.dataset.videoId,el.dataset.videoId]);
+    await f.change({openedVideos:[el.dataset.videoId]});await tick();assert.equal(f.cards().length,24);assert.equal(f.logs.length,1);
+    await f.change({skipOpened:false});await wait(()=>f.logs.length===2);f.box().emit('click',{button:0,target});assert.equal(opened().length,2);
+  }finally{f.close();}
+});
+test('the offer to hide the original feed is shown once and answered for good',async()=>{
+  for(const [answer,hide] of [['hide',true],['keep',undefined]]){
+    const f=harness({mount:true});try{
+      await wait(()=>f.logs.length===1);f.box().querySelectorAll('button').find(b=>b.attrs['data-offer']===answer).emit('click');
+      await wait(()=>f.settings.hideOffered===true);await tick();assert.equal(f.box().querySelector('.mf-offer'),null);assert.equal(f.settings.hideOriginal,hide);assert.equal(f.logs.length,1);
+    }finally{f.close();}
+  }
+  const f=harness({mount:true,extraSettings:{hideOffered:true}});try{await wait(()=>f.logs.length===1);assert.equal(f.box().querySelector('.mf-offer'),null);}finally{f.close();}
+});
+
+const more=f=>f.box().querySelectorAll('button').find(b=>b.attrs['data-mixfeed-action']==='more');
+test('nearing the end prepares the next batch once, and Load more then needs no request',async()=>{
+  const f=harness({mount:true,unique:true,extraSettings:{subsPct:0,similarPct:100,randomPct:0}});try{
+    await wait(()=>f.logs.length===1);f.advance(4000);const before=ids(f);
+    f.scroll();await wait(()=>f.logs.some(m=>m.mode==='prefetch'));const sent=f.requests.length;assert.deepEqual(ids(f),before);
+    f.advance(4000);f.scroll();await new Promise(r=>setTimeout(r,300));assert.equal(f.requests.length,sent);
+    more(f).emit('click');await wait(()=>f.logs.some(m=>m.mode==='more'));
+    assert.equal(f.requests.length,sent);assert.equal(f.cards().length,48);assert.equal(new Set(ids(f)).size,48);assert.deepEqual(ids(f).slice(0,24),before);
+  }finally{f.close();}
+});
+test('Load more joins a batch already being prepared; changing topic cancels it',async()=>{
+  const open=()=>harness({mount:true,unique:true,extraSettings:{subsPct:0,similarPct:100,randomPct:0}});
+  for(const action of ['more','topic']){
+    const f=open();try{
+      await wait(()=>f.logs.length===1);f.advance(4000);f.holdRelated();f.scroll();await wait(()=>f.relatedStarted());const sent=f.requests.length;
+      if(action==='more'){more(f).emit('click');await tick();assert.equal(f.requests.length,sent);f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='more'));assert(f.cards().length>24);}
+      else{chip(f,'Gaming').emit('click');await wait(()=>f.logs.some(m=>m.mode==='category'));f.releaseRelated();await wait(()=>f.logs.some(m=>m.mode==='prefetch'));assert(f.logs.find(m=>m.mode==='prefetch').cancelled);assert.equal(f.state().category,'Gaming');}
+    }finally{f.releaseRelated();f.close();}
+  }
 });

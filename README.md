@@ -2,7 +2,7 @@
 
 **Your YouTube homepage, your choice.**
 
-![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.4.0-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
+![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.5.0-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
 
 Mix Feed is a Firefox extension that lets you decide what appears on your YouTube homepage. Instead of relying entirely on YouTube's default recommendations, create a custom mix of subscriptions, related videos and fresh discoveries.
 
@@ -13,6 +13,9 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 - **Discovery:** Explore unfamiliar creators, topics and video formats through rotating search queries.
 - **Category feeds:** Open a dedicated feed for topics such as Music, Gaming or Science, or add up to eight of your own.
 - **Not for me:** Hide a video, block its channel or block a word in titles, with Undo.
+- **More like this:** Open a feed built from one video you liked.
+- **No reruns:** Skip videos you already opened from Mix Feed, without using YouTube history.
+- **Explained picks:** See which video, search or interest led to each similar or discovery pick.
 - **Length filter:** Set a minimum and maximum video length.
 - **Custom feed balance:** Adjust the relative weight of each source and choose between 8 and 48 videos per batch.
 - **Fewer repeats:** Deduplicate videos and prioritise fresh recommendations and creator diversity.
@@ -25,7 +28,7 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 
 **Requirements:** Desktop Firefox 140 or newer. No API key, additional account or build step is required. A YouTube account is needed for subscription-based recommendations.
 
-Version 1.4.0 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
+Version 1.5.0 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
 
 ### Install from source (temporary)
 
@@ -54,7 +57,15 @@ Open the extension popup and enable Mix Feed. Adjust the three source sliders to
 
 Weights are relative and do not have to add up to 100. Actual proportions depend on available unique videos.
 
-**Shuffle** rearranges available candidates, **Refresh** fetches new candidates subject to a cooldown, and **Load more** appends additional recommendations when available.
+**Shuffle** rearranges available candidates, **Refresh** fetches new candidates subject to a cooldown, and **Load more** appends additional recommendations when available. Mix Feed prepares the next batch as you near the end of the feed, so some videos may be requested that you never see.
+
+### More like this
+
+Choose **More like this** in a video's **⋮** menu to open a feed of related videos. It gets its own chip beside **All**; choose any other chip to leave it. If one page of related videos is not enough, Mix Feed also looks at videos related to those.
+
+### Skipping opened videos
+
+Videos you open from Mix Feed are left out of later mixes. Up to 2,000 video IDs are kept in Firefox. Turn this off or clear the list under **Filters and blocked**. Right-clicking and choosing "Open in New Tab" is not detected.
 
 ### Hiding what you don't want
 
@@ -77,7 +88,7 @@ Use the **⋮** button on a video to hide it, never show its channel, or block a
 Mix Feed is disabled by default, and watch-history access is separately opt-in.
 
 - No developer-operated servers, analytics or third-party tracking.
-- Preferences, including blocked channels, blocked words and hidden videos, are stored locally in Firefox.
+- Preferences, including blocked channels, blocked words, hidden videos and the IDs of videos opened from Mix Feed, are stored locally in Firefox.
 - Candidate metadata and recent video IDs are kept in memory-only, per-tab session storage. Nonempty cached pools are reusable for 10 minutes; recent recommendation IDs are retained for reuse avoidance for up to one hour. Expired entries are pruned on access or save.
 - When enabled, the extension makes additional requests directly to YouTube using your existing browser session, including cookies normally sent to YouTube. These requests may influence YouTube's own recommendations.
 

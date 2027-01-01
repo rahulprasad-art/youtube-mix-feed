@@ -24,7 +24,19 @@ async function clearAll(useHistory){
 function fromYouTube(sender){
   try{return sender.id===api.runtime.id&&Number.isInteger(sender.tab?.id)&&sender.tab.id>=0&&sender.frameId===0&&new URL(sender.url).origin==='https://www.youtube.com';}catch{return false;}
 }
+// Opened videos are recorded here because the page may unload straight after a click.
+let openedQueue=Promise.resolve();
+function recordOpened(id){
+  const job=openedQueue.then(async()=>{
+    const config=E.settings(await api.storage.local.get(E.DEFAULTS));
+    if(!config.enabled||!config.skipOpened)return {ok:false};
+    await api.storage.local.set({openedVideos:E.settings({openedVideos:[...config.openedVideos.filter(x=>x!==id),id]}).openedVideos});
+    return {ok:true};
+  });
+  openedQueue=job.catch(()=>{});return job;
+}
 api.runtime.onMessage.addListener((message,sender)=>{
+  if(message?.type==='opened')return fromYouTube(sender)&&E.validId(message.id)?recordOpened(message.id):undefined;
   if(!fromYouTube(sender)||!['claim','save','position','reset'].includes(message?.type)||typeof message.owner!=='string'||message.owner.length>80)return;
   return serialTab(sender.tab.id,async()=>{
     const key=prefix+sender.tab.id;

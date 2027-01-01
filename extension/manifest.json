@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mix Feed for YouTube",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Custom YouTube home feed with subscriptions, similar videos, discovery and topic-based feeds.",
   "permissions": [
     "storage"

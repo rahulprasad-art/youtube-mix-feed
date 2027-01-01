@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0 — A smarter feed
+- Add "More like this" to the video menu: a temporary feed built from one video, restored like any other feed.
+- Skip videos already opened from Mix Feed, on by default, with an off switch and a clear button. Only video IDs are stored, locally.
+- Explain similar and discovery picks on each card, and rename the "Random" label to "Discovery".
+- Link channel names when YouTube provides the channel link.
+- Ask once, above the feed, whether to hide YouTube's own recommendations.
+- Load faster: request the pages a feed needs together, up to four at a time, and prepare the next batch before you reach the end of the feed.
+- Allow Load more to fetch again after 3 seconds instead of 30, and show cards as they arrive when watch history is on and already loaded.
+- Update the privacy notice. No new permissions. Live YouTube verification remains pending.
+
 ## 1.4.0 — Not for me
 - Add a menu to every video to hide it, block its channel or block a word in titles, with Undo. Cards disappear without rebuilding the feed.
 - Add minimum and maximum video length. A length limit also hides livestreams.

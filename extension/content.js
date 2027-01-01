@@ -7,7 +7,7 @@
   const text = t => t?.simpleText ?? t?.runs?.map(r=>r.text).join('') ?? '';
   const HOME = 'ytd-browse[page-subtype="home"]:not([hidden]) ytd-rich-grid-renderer';
   const REFRESH_MS = 5000;
-  const MORE_FETCH_MS = 30000;
+  const MORE_FETCH_MS = 3000;
   const cache = new Map(), recent = new Map(), topicHistory = new Set(), seedHistory = new Set();
   let generation=0, controller=null, activeBox=null, original=null, refreshAt=0, displayed=new Set(), config=DEFAULTS;
   let busy=false, mountTimer=null, storageGeneration=0, blockedUntil=0, moreAt=0, navigating=false, frame=0, observing=false;
@@ -18,7 +18,7 @@
   let view=null, visibleItems=[], lease=null, positionTimer=null, accountSignal=null, restoring=false, accountResetting=false;
   let revalidationJob=null,unknownTimer=null,unknownSince=null;
   const ACCOUNT_WAIT_MS=600;
-  let activeCategory='All',savedCategory='All';
+  let activeCategory='All',savedCategory='All',like=null;
   const effective=()=>E.categorySettings(config,activeCategory);
   let mountNotice=null,mountTiming=null,observedMasthead=null,needsInitialFill=false;
   // Never read cookies, email addresses, or account names. The visible avatar
@@ -56,9 +56,9 @@
     recent.clear();for(const [id,t] of state.recent)recent.set(id,t);
     topicHistory.clear();for(const t of state.topics)topicHistory.add(t);
     seedHistory.clear();for(const id of state.seeds)seedHistory.add(id);
-    ({refreshAt,moreAt,blockedUntil,view}=state);savedCategory=E.categoryName(config,state.category);
+    ({refreshAt,moreAt,blockedUntil,view}=state);savedCategory=E.categoryName(config,state.category);like=state.like;
   }
-  function snapshot(){return E.cleanState({cache:Object.fromEntries(cache),recent:[...recent],topics:[...topicHistory],seeds:[...seedHistory],refreshAt,moreAt,blockedUntil,view,category:activeCategory},Date.now(),config.useHistory);}
+  function snapshot(){return E.cleanState({cache:Object.fromEntries(cache),recent:[...recent],topics:[...topicHistory],seeds:[...seedHistory],refreshAt,moreAt,blockedUntil,view,category:activeCategory,like},Date.now(),config.useHistory);}
   const clearPrivate=()=>{restoreState({});displayed.clear();};
   async function claim(owner,account,signal){
     try{
@@ -103,8 +103,8 @@
     for(const c of children.flat()) if(c!=null&&c!==false) el.append(c instanceof Node?c:document.createTextNode(String(c)));
     return el;
   }
-  // At most two requests per document, including cancelled/overlapping fills.
-  const pageFetch=fetch.bind(window), limitRequest=E.createLimiter(2), dedupRequest=E.createDeduper();
+  // At most four requests per document, including cancelled/overlapping fills.
+  const pageFetch=fetch.bind(window), limitRequest=E.createLimiter(4), dedupRequest=E.createDeduper();
   const clock=()=>performance.now();
   const round=n=>Math.round(n);
   function newMetrics(mode){
@@ -165,6 +165,7 @@
         id: r.videoId,
         title: text(r.title) || text(r.headline),
         channel: text(r.ownerText) || text(r.shortBylineText) || text(r.longBylineText),
+        channelId: E.findChannelId([r.ownerText, r.shortBylineText, r.longBylineText]),
         meta: [text(r.viewCountText) || text(r.shortViewCountText), text(r.publishedTimeText)]
           .filter(Boolean).join(' • '),
         duration: text(r.lengthText) || text(overlay?.text),
@@ -181,6 +182,7 @@
         id: r.contentId,
         title: md?.title?.content ?? '',
         channel: parts[0] ?? '',
+        channelId: E.findChannelId([rows, md?.image]),
         meta: parts.slice(1).join(' • '),
         duration: E.thumbnailDuration(r.contentImage),
       };
@@ -292,19 +294,26 @@
       });
       if(full){toast('Your block list is full. Remove an entry in the Mix Feed popup.');return;}
       if(!removed){toast('Already blocked.');return;}
-      const generationShown=feedId;
+      const shownFeed=feedId;
       toast(message,async()=>{
         hideToast();
-        try{await changeBlocks(s=>({[key]:s[key].filter(x=>!same(x))}));if(generationShown===feedId)restoreCards(removed);}
+        try{await changeBlocks(s=>({[key]:s[key].filter(x=>!same(x))}));if(shownFeed===feedId)restoreCards(removed);}
         catch{toast('Could not undo. Try the Mix Feed popup.');}
       });
     }catch{toast('Could not save. Please try again.');}
   }
+  function moreLike(v){
+    const box=activeBox;closeMenu();if(!box)return;
+    hideToast();like={id:v.id,title:v.title};
+    selectCategory(box,'like:'+v.id);window.scrollTo({top:0,behavior:'instant'});
+  }
+  const categoryLabel=name=>E.likeSeed(name)?'More like '+(like?.title?'“'+shorten(like.title)+'”':'this'):name;
   function toggleMenu(v,button,holder){
     const wasOpen=openMenu?.button===button;closeMenu();if(wasOpen)return;
     const input=h('input',{class:'mf-word',type:'text',maxlength:'60',placeholder:'Word or phrase','aria-label':'Word or phrase to block in titles'});
     const submit=e=>{e?.preventDefault?.();const word=input.value.trim();if(word)block('blockedWords',word,`Blocking titles with “${shorten(word)}”`,E.MAX_WORDS);else input.focus();};
-    const menu=h('div',{class:'mf-menu',role:'group','aria-label':'Not for me'},
+    const menu=h('div',{class:'mf-menu',role:'group','aria-label':'Video options'},
+      h('button',{type:'button','data-block':'like',onclick:()=>moreLike(v)},'More like this'),
       h('button',{type:'button','data-block':'video',onclick:()=>block('hiddenVideos',{id:v.id,title:v.title},'Video hidden')},'Hide this video'),
       v.channel?h('button',{type:'button','data-block':'channel',onclick:()=>block('blockedChannels',v.channel,`Blocking ${shorten(v.channel)}`,E.MAX_CHANNELS)},'Never show '+shorten(v.channel)):null,
       h('form',{onsubmit:submit},input,h('button',{type:'submit','data-block':'word'},'Block')));
@@ -316,37 +325,74 @@
   document.addEventListener('click',e=>{if(openMenu&&!openMenu.holder.contains(e.target))closeMenu();},true);
   document.addEventListener('keydown',e=>{if(openMenu&&e.key==='Escape')closeMenu(true);});
 
-  const LABELS = { subs: 'Subscribed', similar: 'Similar', random: 'Random' };
+  const LABELS = { subs: 'Subscribed', similar: 'Similar', random: 'Discovery' };
 
   function card(v, index=Infinity) {
-    const more=h('button',{class:'mf-more',type:'button','aria-label':'Not for me: '+v.title,title:'Not for me','aria-expanded':'false',onclick:()=>toggleMenu(v,more,holder)},'⋮');
+    const more=h('button',{class:'mf-more',type:'button','aria-label':'Options for '+v.title,title:'More like this or hide','aria-expanded':'false',onclick:()=>toggleMenu(v,more,holder)},'⋮');
     const holder=h('div',{class:'mf-actions'},more);
     return h('div', { class: 'mf-card', 'data-video-id':v.id },
-      h('a', { href: `/watch?v=${encodeURIComponent(v.id)}` },
+      h('a', { class: 'mf-video', href: `/watch?v=${encodeURIComponent(v.id)}` },
         h('div', { class: 'mf-thumb' },
           h('img', { src: `https://i.ytimg.com/vi/${encodeURIComponent(v.id)}/mqdefault.jpg`, loading: index<4?'eager':'lazy', fetchpriority: index<4?'high':'auto', decoding:'async', alt: '', referrerpolicy: 'no-referrer' }),
           h('span', { class: `mf-tag mf-${v.src}` }, v.src==='random'&&activeCategory!=='All'?activeCategory:LABELS[v.src]),
           v.duration ? h('span', { class: 'mf-dur' }, v.duration) : null,
         ),
         h('div', { class: 'mf-title', title: v.title }, v.title),
-        h('div', { class: 'mf-sub' }, v.channel),
-        v.meta ? h('div', { class: 'mf-sub' }, v.meta) : null,
       ),
+      h('div', { class: 'mf-sub' }, E.channelId(v.channelId) ? h('a', { class: 'mf-channel', href: '/channel/' + v.channelId }, v.channel) : v.channel),
+      v.meta ? h('div', { class: 'mf-sub' }, v.meta) : null,
+      v.why ? h('div', { class: 'mf-sub mf-why', title: v.why }, v.why) : null,
       holder,
     );
   }
 
 
   function restoreOriginal(){if(original)original.classList.remove('mf-hidden-original');original=null;}
+  // Ask once whether to hide YouTube's feed, after there is a mix to compare it with.
+  function syncOffer(box){
+    const shown=box.querySelector('.mf-offer');
+    if(config.hideOriginal||config.hideOffered){shown?.remove();return;}
+    if(shown||!box.querySelector('.mf-card'))return;
+    const answer=values=>saveSettings({...values,hideOffered:true}).catch(()=>toast('Could not save. Please try again.'));
+    box.insertBefore(h('div',{class:'mf-offer'},
+      h('span',{},"Hide YouTube's own recommendations below this feed?"),
+      h('button',{class:'mf-btn',type:'button','data-offer':'hide',onclick:()=>answer({hideOriginal:true})},'Hide them'),
+      h('button',{class:'mf-btn',type:'button','data-offer':'keep',onclick:()=>answer({})},'Keep both')),box.querySelector('.mf-status'));
+  }
   function applyOriginal(box){
     const grid=document.querySelector(HOME);
     const target=config.enabled&&config.hideOriginal&&grid&&box.isConnected&&box.querySelector('.mf-card')?grid:null;
     if(original!==target){restoreOriginal();original=target;}
     if(original&&!original.classList.contains('mf-hidden-original'))original.classList.add('mf-hidden-original');
+    syncOffer(box);
   }
+  // Fetch the next batch while the user is still reading this one. Load more
+  // then waits for this job instead of starting over. At most once per batch.
+  let prefetchJob=null,prefetchedView=null;
+  function stopPrefetch(){prefetchJob?.controller.abort();prefetchJob=null;}
+  function prefetchMore(){
+    const box=activeBox,s=effective(),now=Date.now();
+    if(!box||busy||prefetchJob||revalidationJob||!view||view.id===prefetchedView||displayed.size>=E.MAX_VIEW||document.hidden||now<blockedUntil||now-moreAt<MORE_FETCH_MS)return;
+    if(s.useHistory&&!E.cacheFresh(cache.get('history')))return;
+    const targets=['similar','random'].filter(k=>E.weights(s)[k]>0);if(!targets.length)return;
+    prefetchedView=view.id;
+    if(mix(cachedSources(s,!s.useHistory),s,displayed,new Set(recent.keys()),Math.random,{allowRecent:false}).items.length>=s.total)return;
+    const job={controller:new AbortController()},signal=job.controller.signal,held=lease,hint=accountSignal,metrics=newMetrics('prefetch');
+    const valid=()=>!signal.aborted&&box===activeBox&&hint===accountHint();
+    prefetchJob=job;moreAt=now;
+    job.done=(async()=>{
+      try{await sources(s,signal,metrics,{extend:true,targets,excluded:displayed});}catch{/* Load more reports any lasting problem */}
+      finally{
+        if(held&&valid())await persist(held.owner,held.account,signal);
+        console.debug('[Mix Feed performance]',report(metrics,clock()-metrics.started,signal.aborted));
+        if(prefetchJob===job)prefetchJob=null;
+      }
+    })();
+  }
+  const nearEnd=()=>activeBox?.querySelector('.mf-footer')?.getBoundingClientRect().top<window.innerHeight*3;
   function stopRevalidation(){revalidationJob?.controller.abort();revalidationJob=null;}
   function clearAccountWait(){clearTimeout(unknownTimer);unknownTimer=null;unknownSince=null;}
-  function invalidate(){closeMenu();stopRevalidation();clearAccountWait();mountNotice=null;mountTiming=null;generation++;controller?.abort();controller=null;busy=false;lease=null;clearTimeout(positionTimer);positionTimer=null;restoring=false;}
+  function invalidate(){closeMenu();stopPrefetch();stopRevalidation();clearAccountWait();mountNotice=null;mountTiming=null;generation++;controller?.abort();controller=null;busy=false;lease=null;clearTimeout(positionTimer);positionTimer=null;restoring=false;}
   function capturePosition(){
     const anchor=[...(activeBox?.querySelectorAll('.mf-card')||[])].find(el=>el.getBoundingClientRect().bottom>64);
     return E.cleanPosition({anchor:anchor?.dataset.videoId,offset:anchor?.getBoundingClientRect().top,y:window.scrollY});
@@ -361,7 +407,7 @@
   }
   window.addEventListener('scroll',()=>{
     if(!activeBox||!view||restoring||positionTimer!==null)return;
-    positionTimer=setTimeout(savePosition,500);
+    positionTimer=setTimeout(()=>{savePosition();if(nearEnd())prefetchMore();},250);
   },{passive:true});
   function restorePosition(box,position,token){
     restoring=true;
@@ -398,7 +444,7 @@
     });
   }
   function clearSkeleton(grid){for(const node of grid.querySelectorAll('.mf-skeleton'))node.remove();}
-  function feedStatus(items){if(activeCategory!=='All')return `${items.length} videos · ${activeCategory}`;const counts={subs:0,similar:0,random:0};for(const v of items)counts[v.src]++;return `${items.length} videos · ${counts.subs} subscribed · ${counts.similar} similar · ${counts.random} discovery`;}
+  function feedStatus(items){if(activeCategory!=='All')return `${items.length} videos · ${categoryLabel(activeCategory)}`;const counts={subs:0,similar:0,random:0};for(const v of items)counts[v.src]++;return `${items.length} videos · ${counts.subs} subscribed · ${counts.similar} similar · ${counts.random} discovery`;}
   function renderView(grid,items){grid.replaceChildren(...items.map(card));visibleItems=[...items];displayed=new Set(items.map(v=>v.id));}
 
   function teardown(keepShell=false){
@@ -417,10 +463,11 @@
   function syncCategories(box){
     const bar=box.querySelector('.mf-categories');if(!bar)return;
     // Avoid replacing the focused chip during ordinary refreshes.
-    const labels=E.categories(config),signature=JSON.stringify(labels);
+    const labels=E.categories(config);if(E.likeSeed(activeCategory))labels.splice(1,0,activeCategory);
+    const signature=JSON.stringify(labels.map(categoryLabel));
     if(bar.getAttribute('data-category-list')!==signature){
       bar.setAttribute('data-category-list',signature);
-      bar.replaceChildren(...labels.map(label=>h('button',{class:'mf-category',type:'button','data-category':label,'aria-pressed':String(label===activeCategory),onclick:()=>selectCategory(box,label)},label)));
+      bar.replaceChildren(...labels.map(label=>h('button',{class:'mf-category',type:'button','data-category':label,'aria-pressed':String(label===activeCategory),onclick:()=>selectCategory(box,label)},categoryLabel(label))));
     }
     for(const chip of bar.querySelectorAll('button'))chip.setAttribute('aria-pressed',String(chip.getAttribute('data-category')===activeCategory));
   }
@@ -442,6 +489,7 @@
     const paint=fn=>{const t=clock();fn();painted=true;metrics.renderMs+=clock()-t;first();};
     const finishForeground=()=>{if(foregroundEnd===null)foregroundEnd=clock()-started;};
     const complete=()=>{first();metrics.completeFeedMs??=metrics.firstCardsMs??clock()-started;finishForeground();};
+    const ready=append?prefetchJob?.done:null;if(!append)stopPrefetch();
     stopRevalidation();savePosition();lease=null;
     const token=++generation, c=new AbortController(),owner=crypto.randomUUID();controller=c;busy=true;fillMode=mode;if(!append){closeMenu();feedId++;}controls(box,true);
     status.textContent=append?'Loading more videos…':force?'Refreshing your mix…':'Loading your mix…';box.setAttribute('aria-busy','true');skeleton(grid,config.total);
@@ -492,9 +540,13 @@
     };
     const persistState=()=>claimed&&current()?persist(owner,account,c.signal):Promise.resolve();
     try{
+      // Finish before claiming: the claim reloads the saved pools.
+      if(ready){await ready;if(!current())return;}
       const hashing=clock();account=await accountKey(hint);metrics.accountKeyMs=round(clock()-hashing);if(!current())return;
-      const claiming=clock();claimed=await claim(owner,account,c.signal);metrics.claimMs=round(clock()-claiming);if(!current()||claimed===null)return;
+      const chosenLike=like,claiming=clock();claimed=await claim(owner,account,c.signal);metrics.claimMs=round(clock()-claiming);if(!current()||claimed===null)return;
       lease=claimed?{owner,account}:null;
+      // Claiming loads the saved session, which may hold an older choice.
+      if(mode!=='initial'||!claimed)like=chosenLike;
       if(mode==='initial'&&claimed)activeCategory=savedCategory;
       activeCategory=E.categoryName(config,activeCategory);s=effective();pool=E.scopedCache(cache,s);syncCategories(box);
       // Blocks may have changed since this view was saved.
@@ -526,10 +578,10 @@
       }
       if(mode==='shuffle'&&s.useHistory&&!E.cacheFresh(cache.get('history'))){status.textContent='Watch-history cache expired. Use Refresh to update it.';return;}
       const historyExpired=s.useHistory&&!E.cacheFresh(cache.get('history'));
-      if((mode==='initial'||mode==='category')&&!s.useHistory&&!grid.querySelector('.mf-card')){
+      if((mode==='initial'||mode==='category')&&(!s.useHistory||E.cacheFresh(cache.get('history')))&&!grid.querySelector('.mf-card')){
         slots=E.progressiveSlots(s);grid.replaceChildren(...slots.map(placeholder));
       }
-      const {out,warnings}=await sources(s,c.signal,metrics,{cachedOnly:mode==='shuffle'||(append&&!historyExpired),allowStale:mode==='shuffle'&&!s.useHistory,historyOnly:append&&historyExpired,excluded:append?displayed:new Set()},progress);
+      const {out,warnings}=await sources(s,c.signal,metrics,{cachedOnly:mode==='shuffle'||(append&&!historyExpired),allowStale:(mode==='shuffle'||append)&&!s.useHistory,historyOnly:append&&historyExpired,excluded:append?displayed:new Set()},progress);
       if(!current())return;
       if(s.useHistory&&!E.cacheFresh(cache.get('history'))){status.textContent='Could not refresh watch history. Try Refresh or disable history in settings.';await persistState();return;}
       const excluded=append?displayed:new Set(), recentIds=new Set(recent.keys());
@@ -556,7 +608,7 @@
       if(append){const blocked=E.blockFilter(config);result.items=result.items.filter(v=>!blocked(v));}
       if(!result.items.length){
         if(!append&&!grid.querySelector('.mf-card')){grid.replaceChildren();displayed.clear();restoreOriginal();}
-        status.textContent=append?'No more unique videos available. Try Refresh or Load more again in 30 seconds.':'No videos available. Try Refresh or change your sources.';
+        status.textContent=append?'No more unique videos available. Try Refresh or Load more again in a few seconds.':'No videos available. Try Refresh or change your sources.';
         if(warnings.length)status.textContent+=' ('+warnings.join('; ')+')';await persistState();if(mode==='shuffle'&&!s.useHistory)revalidate();return;
       }
       if(!await mounted())return;
@@ -605,9 +657,15 @@
         h('div',{class:'mf-toolbar'},h('div',{class:'mf-head'},h('h2',{},'Mix Feed'),button('Shuffle','shuffle'),button('Refresh','refresh'),h('button',{class:'mf-btn',type:'button',onclick:()=>saveSettings({enabled:false})},'Turn off')),
         h('div',{class:'mf-categories',role:'group','aria-label':'Discovery categories'})),
         h('div',{class:'mf-status',role:'status','aria-live':'polite'},'Checking YouTube session…'),h('div',{class:'mf-grid'}),
-        h('div',{class:'mf-footer'},button('Load more','more')),h('div',{class:'mf-toast',role:'status','aria-live':'polite'}));
+        h('div',{class:'mf-footer',onpointerenter:prefetchMore},button('Load more','more')),h('div',{class:'mf-toast',role:'status','aria-live':'polite'}));
       activeBox=box;syncCategories(box);needsInitialFill=true;controls(box,true);skeleton(box.querySelector('.mf-grid'),config.total);
       box.addEventListener('click',e=>{if(e.target.closest('.mf-card a'))savePosition();},true);
+      // Left and middle clicks both open the video.
+      const opened=e=>{
+        const id=e.button<2&&config.skipOpened&&e.target.closest('.mf-video')?.parentElement?.dataset.videoId;
+        if(id)api.runtime.sendMessage({type:'opened',id}).catch(()=>{});
+      };
+      box.addEventListener('click',opened,true);box.addEventListener('auxclick',opened,true);
     }
     if(grid?.parentElement&&(!activeBox.isConnected||activeBox.parentElement!==grid.parentElement||grid.previousElementSibling!==activeBox)){
       grid.parentElement.insertBefore(activeBox,grid);mountTiming?.();mountNotice?.();
@@ -666,7 +724,7 @@
       if(!config.enabled){activeCategory='All';stopObserver();teardown();return;}
       startObserver();
       if(activeBox&&!needsInitialFill){
-        if(Object.keys(changes).every(k=>k==='hideOriginal'||E.BLOCK_KEYS.includes(k))){applyOriginal(activeBox);if(blocksChanged)applyBlocks();}
+        if(Object.keys(changes).every(k=>['hideOriginal','hideOffered','openedVideos'].includes(k)||E.BLOCK_KEYS.includes(k))){applyOriginal(activeBox);if(blocksChanged)applyBlocks();}
         else{invalidate();fill(activeBox,'settings');}
       }else scheduleMount();
     }catch{stopObserver();teardown();}
