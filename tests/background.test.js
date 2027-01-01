@@ -4,7 +4,7 @@ function fixture(beforeGet=async()=>{}){
   const data={};const config={...E.DEFAULTS,enabled:true};let onMessage,onChange,onRemoved;
   const clone=x=>structuredClone(x);
   const session={async get(k){await beforeGet(k);return clone(k===null?data:{[k]:data[k]});},async set(d){Object.assign(data,clone(d));},async remove(keys){for(const k of [].concat(keys))delete data[k];}};
-  const browser={runtime:{id:'test',onMessage:{addListener(fn){onMessage=fn;}}},storage:{session,local:{async get(){return clone(config);}},onChanged:{addListener(fn){onChange=fn;}}},tabs:{onRemoved:{addListener(fn){onRemoved=fn;}}}};
+  const browser={runtime:{id:'test',onMessage:{addListener(fn){onMessage=fn;}}},storage:{session,local:{async get(){return clone(config);},async set(v){Object.assign(config,clone(v));}},onChanged:{addListener(fn){onChange=fn;}}},tabs:{onRemoved:{addListener(fn){onRemoved=fn;}}}};
   vm.runInNewContext(source,{browser,MixFeedEngine:E,URL,Date,Promise});
   const send=(type,owner,tab=1,state={},useHistory=config.useHistory,account='guest',extra={})=>onMessage({type,owner,useHistory,state,account,...extra},{id:'test',tab:{id:tab},frameId:0,url:'https://www.youtube.com/'});
   return {send,config,data,onMessage,onChange,onRemoved};
@@ -32,4 +32,10 @@ test('unknown claim, save, position and reset leave the known account record unt
   const before=structuredClone(f.data);const r=await f.send('claim','unknown',1,{},false,unknown);assert(r.ok&&r.transient);assert.equal(r.state.view,null);assert.deepEqual(r.state.cache,{});
   await f.send('save','unknown',1,{view:view('bad')},false,unknown);await f.send('position','unknown',1,{},false,unknown,{viewId:'view-1',position:{y:999}});await f.send('reset','unknown',1,{},false,unknown);assert.deepEqual(f.data,before);
   const restored=await f.send('claim','next',1,{},false,avatar);assert.equal(restored.state.view.id,'view-1');assert(restored.state.cache.subs);assert.equal(restored.state.recent.length,1);assert(restored.state.refreshAt>0);
+});
+test('opened videos are stored in order without lost updates, only when allowed',async()=>{
+  const f=fixture(),from={id:'test',tab:{id:1},frameId:0,url:'https://www.youtube.com/'},open=(id,sender=from)=>f.onMessage({type:'opened',id},sender);
+  await Promise.all([open('aaaaaaaaaaa'),open('bbbbbbbbbbb'),open('aaaaaaaaaaa')]);assert.deepEqual([...f.config.openedVideos],['bbbbbbbbbbb','aaaaaaaaaaa']);
+  assert.equal(open('bad'),undefined);assert.equal(open('ccccccccccc',{...from,url:'https://example.com/'}),undefined);
+  f.config.skipOpened=false;await open('ccccccccccc');assert.equal(f.config.openedVideos.length,2);
 });

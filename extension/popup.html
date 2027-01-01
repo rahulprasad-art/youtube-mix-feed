@@ -13,10 +13,12 @@
 <label class="toggle"><input id="hideOriginal" type="checkbox"> Hide original feed when mix loads</label>
 </fieldset>
 <details class="discovery-options"><summary>Filters and blocked</summary>
-<p>Use the ⋮ button on a video to hide it, its channel or a word. Lists are saved only in Firefox.</p>
+<p>Use the ⋮ button on a video to find more like it, or to hide it, its channel or a word. Lists are saved only in Firefox.</p>
 <div class="length-row"><label for="minMinutes">At least</label><select id="minMinutes"><option value="0">Any length</option><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select></div>
 <div class="length-row"><label for="maxMinutes">At most</label><select id="maxMinutes"><option value="0">Any length</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option></select></div>
 <p>Setting a length also hides livestreams.</p>
+<label class="toggle"><input id="skipOpened" type="checkbox"> Skip videos I already opened from Mix Feed</label>
+<button id="clearOpened" type="button"></button>
 <label for="blockWord">Block a word or phrase in titles</label>
 <div class="custom-row"><input id="blockWord" type="text" maxlength="60" placeholder="e.g. prank" autocomplete="off"><button id="addWord" type="button">Block</button></div>
 <div id="blockedWords" class="block-list"></div>
