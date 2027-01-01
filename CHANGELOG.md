@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.8.0 — One homepage
+- Replace the topic chips with a single feed. Interests and liked topics now steer its Discovery part. Nothing in your settings is lost; your own categories become your own interests.
+- Replace Shuffle and Refresh with **Fresh feed**. It shows saved videos you have not seen, and requests a page only when they run out or none match your interests. It never brings back a feed it just replaced.
+- Show saved videos at once on Load more, then add more as they arrive.
+- Turn off loading in advance until request volume has been tested for longer.
+- Combine "I like this" and "More like this" into one lasting choice. It no longer opens a separate feed; the next related videos start from the video you chose.
+- Changing interests no longer reloads the feed or requests anything.
+- Fix searching refused topics when every topic of an interest was refused. Another interest is used, or no search is made.
+- Never request anything when the background script cannot confirm the shared request limit. Saved videos are used, and a limit met in one tab still stops the others.
+- Fix a page being requested twice when loading in advance had just failed.
+- Remove saved category feeds from open tabs on update.
+- Add ESLint, Prettier, web-ext and VS Code debugging for development, and run them in CI.
+- No new permissions. Tested with a local stand-in for YouTube. Live verification of this version is pending.
+
 ## 1.7.1 — Fewer requests, calmer limits
 - Share one request budget between all YouTube tabs: at most 10 in a minute, 30 in ten minutes and 90 in an hour. YouTube does not publish its limits, so these are cautious guesses.
 - Request much less: a new feed needs about three pages instead of five, and a second tab uses what the first one loaded. Videos found by searches are reused for up to six hours.

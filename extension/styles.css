@@ -21,7 +21,7 @@ html[dark] #mixfeed {
   --mf-thumb-bg: #272727;
   --mf-toolbar-bg: #0f0f0f;
 }
-/* Title and category rows stick together, so neither can cover the other. */
+/* The title and its buttons stay visible while scrolling. */
 #mixfeed > .mf-toolbar {
   position: sticky;
   top: var(--ytd-masthead-height, 56px);
@@ -167,11 +167,6 @@ html[dark] #mixfeed {
 
 /* Independent discovery navigation. Native buttons remain keyboard accessible. */
 /* One scrolling row keeps the sticky toolbar short on narrow windows. */
-#mixfeed .mf-categories { display:flex !important; flex-wrap:nowrap; gap:8px; margin:0; padding:0 0 10px; min-width:0; overflow-x:auto; scrollbar-width:thin; }
-#mixfeed button.mf-category:focus-visible { outline-offset:-2px; }
-#mixfeed button.mf-category { appearance:none; display:inline-flex !important; align-items:center; justify-content:center; visibility:visible !important; opacity:1 !important; flex-shrink:0; min-height:32px; white-space:nowrap; border:0; border-radius:8px; padding:6px 12px; font:500 14px/20px Roboto,Arial,sans-serif; background:var(--mf-chip); color:var(--mf-text); cursor:pointer; }
-#mixfeed button.mf-category:hover { background:var(--mf-chip-hover); }
-#mixfeed button.mf-category[aria-pressed="true"] { background:var(--mf-text); color:var(--mf-toolbar-bg); }
 #mixfeed .mf-tag { max-width:calc(100% - 24px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 
 /* "Not for me" menu. It sits beside the title, outside the video link. */

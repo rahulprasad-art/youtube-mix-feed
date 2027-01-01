@@ -161,8 +161,21 @@ function fromPopup(message){
   });
 }
 const isPopup=sender=>sender.id===api.runtime.id&&!!sender.url&&sender.url.startsWith(api.runtime.getURL('popup.html'));
-// Runs after an install or update, and is safe to repeat.
-async function upgrade(){const patch=E.migrate(await api.storage.local.get('schemaVersion'));if(Object.keys(patch).length)await api.storage.local.set(patch);}
+/* Runs after an install or update, and is safe to repeat. The version is saved last,
+ * so an upgrade that was interrupted runs again. */
+function upgrade(){
+  return serialAll(async()=>{
+    const patch=E.migrate(await api.storage.local.get('schemaVersion'));
+    if(!Object.keys(patch).length)return;
+    const all=await api.storage.session.get(null),changed={};
+    for(const [key,record] of Object.entries(all)){
+      if(key.startsWith(POOL))changed[key]=E.migrateSession(record);
+      else if(key.startsWith(prefix)&&record?.state)changed[key]={...record,state:E.migrateSession(record.state)};
+    }
+    if(Object.keys(changed).length)await api.storage.session.set(changed);
+    await api.storage.local.set(patch);
+  });
+}
 api.runtime.onInstalled.addListener(()=>upgrade().catch(()=>{}));
 api.runtime.onMessage.addListener((message,sender)=>{
   if(['profiles','edit','forget','delete','adopt'].includes(message?.type))return isPopup(sender)?fromPopup(message):undefined;
@@ -187,8 +200,7 @@ api.runtime.onMessage.addListener((message,sender)=>{
       const pool=await serialPools(()=>readPool(message.account,config.useHistory));
       const {cache,topics,seeds,likedSeeds}=pool,own=stored?.useHistory===config.useHistory&&stored.account===message.account?stored.state:{};
       const state=E.cleanState({...own,cache,topics,seeds,likedSeeds},Date.now(),config.useHistory);
-      state.category=E.categoryName(config,state.category);
-      if(!E.viewMatches(state.view,E.categorySettings(config,state.category)))state.view=null;
+      if(!E.viewMatches(state.view,config))state.view=null;
       const id=await profileId(message.account);
       await api.storage.session.set({[key]:{owner:message.owner,account:message.account,useHistory:config.useHistory,state:withoutPool(state)}});
       // Wait for earlier feedback, so this page starts from the latest preferences.
@@ -198,13 +210,12 @@ api.runtime.onMessage.addListener((message,sender)=>{
     if(message.type==='reset'){await api.storage.session.remove(key);return {ok:true};}
     if(message.type==='position'){
       const state=E.cleanState(stored.state,Date.now(),config.useHistory);
-      if(!E.viewMatches(state.view,E.categorySettings(config,state.category))||state.view.id!==message.viewId)return {ok:false};
+      if(!E.viewMatches(state.view,config)||state.view.id!==message.viewId)return {ok:false};
       state.view=E.cleanView({...state.view,position:message.position});
       await api.storage.session.set({[key]:{...stored,state}});return {ok:true};
     }
     const state=E.cleanState(message.state,Date.now(),config.useHistory);
-    state.category=E.categoryName(config,state.category);
-    if(!E.viewMatches(state.view,E.categorySettings(config,state.category)))state.view=null;
+    if(!E.viewMatches(state.view,config))state.view=null;
     await writePool(message.account,config.useHistory,state);
     await api.storage.session.set({[key]:{owner:message.owner,account:message.account,useHistory:config.useHistory,state:withoutPool(state)}});
     return {ok:true};

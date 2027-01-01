@@ -53,7 +53,7 @@ test('disliked videos never return and similar ones appear only when nothing els
 test('topics the user never wants are blocked in every path, and are not searched',()=>{
   const topic='Gaming/RPGs',taste=P.taste(P.change(none,{kind:'topic',topic,value:0},NOW),NOW),all=pool(1,30,()=>({topic}));
   const s={...only,taste};assert.equal(E.mix({random:all},s,new Set(),new Set(all.map(x=>x.id))).items.length,0);
-  for(const category of ['All','Gaming','Discovery'])for(const surprisePct of [0,50,100]){const h=new Set(),rng=seeded(4);for(let i=0;i<200;i++)assert.notEqual(T.planSearch({category,interests:['Gaming'],surprisePct,taste},h,rng).topic,topic);}
+  for(const interests of [[],['Gaming'],['Gaming','Science']])for(const surprisePct of [0,50,100]){const h=new Set(),rng=seeded(4);for(let i=0;i<200;i++)assert.notEqual(T.planSearch({interests,surprisePct,taste},h,rng).topic,topic);}
 });
 test('favourite creators rise, but never fill a feed',()=>{
   const p=P.change(none,{kind:'favourite',value:true,item:{channel:'Fav'}},NOW),count=(t,many)=>{const random=pool(1,80,i=>(many?i>=20&&i<60:i===30)?{channel:'Fav'}:{});let n=0;for(let seed=1;seed<21;seed++)n+=E.mix({random},{...only,taste:t},new Set(),new Set(),seeded(seed)).items.filter(x=>x.channel==='Fav').length;return n/20;};
@@ -75,19 +75,28 @@ test('unseen videos come first, then the ones shown longest ago',()=>{
 
 test('liked topics are searched more, without taking over; exploration and adjacent topics remain',()=>{
   let p=none;for(let i=0;i<12;i++)p=rate(p,v(i,{topic:'Gaming/RPGs'}),1);const taste=P.taste(p,NOW);
-  const plan=(more,n=1000)=>{const h=new Set(),rng=seeded(7);return Array.from({length:n},()=>T.planSearch({category:'All',taste,...more},h,rng));};
+  const plan=(more,n=1000)=>{const h=new Set(),rng=seeded(7);return Array.from({length:n},()=>T.planSearch({taste,...more},h,rng));};
   const share=(list,f)=>list.filter(f).length/list.length,rpg=x=>x.topic==='Gaming/RPGs';
   const learned=plan({});assert(share(learned,rpg)>0.1&&share(learned,rpg)<0.3,'RPG share '+share(learned,rpg));assert(share(learned,x=>x.reason==='adjacent')>0.05);assert(new Set(learned.map(x=>x.category)).size>=12);
   assert(new Set(learned.filter(rpg).map(x=>x.query)).size>=10,'liked topics are searched in different ways');
   for(let i=3;i<learned.length;i++)if(learned[i].reason==='liked')assert(!learned.slice(i-3,i).some(rpg),'a liked topic rests between searches');
   const mixed=plan({interests:['Science']});assert(share(mixed,x=>x.interest==='Science')>0.5);assert(share(mixed,x=>!x.interest&&x.reason!=='liked')>0.12);
-  assert.equal(share(plan({surprisePct:100}),x=>x.reason==='liked'),0);assert(plan({category:'Cooking'}).every(x=>x.category==='Cooking'));
+  assert.equal(share(plan({surprisePct:100}),x=>x.reason==='liked'),0);assert(plan({interests:['Cooking'],surprisePct:0}).every(x=>x.category==='Cooking'||x.reason==='liked'));
   const gone=P.taste(rate(none,v(1,{topic:'Cars/Reviews'}),1),NOW);assert(Array.from({length:200},()=>T.planSearch({taste:gone},new Set())).every(x=>x.category!=='Cars'),'removed custom categories are not searched');
 });
-test('disliked topics are searched less but the category still works',()=>{
-  let p=none;for(let i=0;i<4;i++)p=rate(p,v(i,{topic:'Gaming/RPGs'}),-1);const taste=P.taste(p,NOW),count=t=>{const h=new Set(),rng=seeded(3);return Array.from({length:500},()=>T.planSearch({category:'Gaming',taste:t},h,rng)).filter(x=>x.topic==='Gaming/RPGs').length;};
+test('disliked topics are searched less but the interest still works',()=>{
+  let p=none;for(let i=0;i<4;i++)p=rate(p,v(i,{topic:'Gaming/RPGs'}),-1);const taste=P.taste(p,NOW),count=t=>{const h=new Set(),rng=seeded(3);return Array.from({length:500},()=>T.planSearch({interests:['Gaming'],surprisePct:0,taste:t},h,rng)).filter(x=>x.topic==='Gaming/RPGs').length;};
   assert(count(taste)<count(null)*0.6);
-  for(const t of T.subtopics('Gaming'))p=P.change(p,{kind:'topic',topic:'Gaming/'+t.name,value:0},NOW);assert(T.planSearch({category:'Gaming',taste:P.taste(p,NOW)},new Set()).query);
+});
+const refuse=(...names)=>P.taste(names.flatMap(c=>T.subtopics(c).map(t=>c+'/'+t.name)).reduce((p,topic)=>P.change(p,{kind:'topic',topic,value:0},NOW),none),NOW);
+test('a fully blocked interest is never searched: another interest is used, or nothing',()=>{
+  const taste=refuse('Gaming'),run=(more,n=300)=>{const h=new Set(),rng=seeded(5);return Array.from({length:n},()=>T.planSearch({taste,surprisePct:0,...more},h,rng));};
+  assert(run({interests:['Gaming','Science']}).every(x=>x.category==='Science'&&x.interest==='Science'));
+  assert(run({interests:['Gaming']}).every(x=>x===null),'no query rather than a blocked one');
+  const h=new Set(['kept']);assert.equal(T.planSearch({interests:['Gaming'],surprisePct:0,taste},h),null);assert.deepEqual([...h],['kept'],'nothing is recorded as searched');
+  // Unexpected searches stay possible, but never inside the blocked interest.
+  const some=run({interests:['Gaming'],surprisePct:50}).filter(Boolean);assert(some.length>100);assert(some.every(x=>x.category!=='Gaming'));assert(run({interests:[],surprisePct:20}).every(x=>x&&x.category!=='Gaming'));
+  const all=refuse(...T.CATEGORIES,T.BROAD);for(const surprisePct of [0,50,100])for(const interests of [[],['Science']])assert.equal(T.planSearch({interests,surprisePct,taste:all},new Set()),null);
 });
 
 // A month of daily use against a stand-in catalogue where each search has 60 fixed videos.

@@ -2,7 +2,7 @@
 
 **Your YouTube homepage, your choice.**
 
-![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.7.1-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
+![Firefox](https://img.shields.io/badge/Firefox-140%2B-FF7139?logo=firefoxbrowser&logoColor=white) ![Version](https://img.shields.io/badge/version-1.8.0-blue) ![Status](https://img.shields.io/badge/status-beta-orange)
 
 Mix Feed is a Firefox extension that lets you decide what appears on your YouTube homepage. Instead of relying entirely on YouTube's default recommendations, create a custom mix of subscriptions, related videos and fresh discoveries.
 
@@ -11,17 +11,16 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 - **Subscriptions:** Keep up with recent uploads from your favourite creators.
 - **Similar videos:** Find related content using subscription videos and, optionally, recent watch history.
 - **Discovery:** Explore unfamiliar creators, topics and video formats through rotating search queries.
-- **Category feeds:** Open a dedicated feed for topics such as Music, Gaming or Science, or add up to eight of your own.
+- **One feed:** Everything appears on a single homepage. Choose interests such as Music, Gaming or Science, or add up to eight of your own, and Discovery searches for them.
 - **Not for me:** Hide a video, block its channel or block a word in titles, with Undo.
-- **Lasting feedback:** Like or dislike videos, favourite channels and refuse topics. Every entry can be reviewed, changed or removed.
-- **More like this:** Open a feed built from one video you liked.
+- **Lasting feedback:** Ask for more or less like a video, mark favourite channels and refuse topics. Every entry can be reviewed, changed or removed.
 - **No reruns:** Skip videos you already opened from Mix Feed, without using YouTube history.
 - **Explained picks:** See which video, search or interest led to each pick, and ask "Why this video?" for more.
 - **Length filter:** Set a minimum and maximum video length.
 - **Custom feed balance:** Adjust the relative weight of each source and choose between 8 and 48 videos per batch.
 - **Ranked, varied picks:** Videos are ranked by relevance, freshness, your interests and new creators, then spread across topics and channels. View counts are not used.
 - **Fewer repeats:** Skip duplicates, near-identical titles and videos recommended in the last 30 days (adjustable).
-- **Shuffle, Refresh and Load more:** Explore additional videos without unnecessarily refetching cached results.
+- **Fresh feed and Load more:** See videos you have not been shown, using saved ones before requesting more.
 - **Few requests:** Saved videos are reused across navigation and tabs, and a shared budget limits how much is requested from YouTube.
 - **Optional homepage replacement:** Hide YouTube's original feed once Mix Feed loads.
 - **Light and dark mode:** Match YouTube's appearance.
@@ -30,7 +29,7 @@ Mix Feed is a Firefox extension that lets you decide what appears on your YouTub
 
 **Requirements:** Desktop Firefox 140 or newer. No API key, additional account or build step is required. A YouTube account is needed for subscription-based recommendations.
 
-Version 1.7.1 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
+Version 1.8.0 is a beta. A permanent installation requires a Mozilla-signed add-on; public listing availability is not yet confirmed.
 
 ### Install from source (temporary)
 
@@ -59,7 +58,7 @@ Open the extension popup and enable Mix Feed. Adjust the three source sliders to
 
 Weights are relative and do not have to add up to 100. Actual proportions depend on available unique videos.
 
-**Shuffle** rearranges saved videos without any request, **Refresh** fetches new ones, and **Load more** adds further videos, using saved ones first. Near the end of the feed, Mix Feed may request one page in advance if the saved videos cannot fill most of another batch.
+**Fresh feed** replaces the feed with videos you have not seen, and **Load more** adds to it. Both use saved videos first. YouTube is asked for another page only when those cannot fill most of a batch, or when you chose interests that no saved video matches. Nothing is requested in advance.
 
 ### When Mix Feed pauses
 
@@ -76,7 +75,7 @@ Open a video's **⋮** menu:
 
 | Choice | Effect |
 | --- | --- |
-| **I like this** | Similar videos, topics and creators appear more often. |
+| **More like this** | Similar videos, topics and creators appear more often. The next page of related videos starts from this one. Your feed stays as it is. |
 | **Less like this** | Removes the video and lowers similar ones. They appear only when little else is available. |
 | **Favourite channel** | Ranks that channel higher, with at most two of its videos per batch when others are available. |
 | **Not interested in …** | Never searches for or shows that topic again. Offered on discovery videos, whose topic is known. |
@@ -94,29 +93,28 @@ Preferences and recommendation memory are kept separately for each YouTube accou
 - **Unrecognized account:** Feedback works until the page closes and is not saved.
 - **Shared by all accounts:** feed settings, hidden videos, blocked channels and blocked words.
 
-### More like this
-
-Choose **More like this** in a video's **⋮** menu to open a feed of related videos. It gets its own chip beside **All**; choose any other chip to leave it. If one page of related videos is not enough, Mix Feed also looks at videos related to those.
-
 ### Skipping opened videos
 
 Videos you open from Mix Feed are left out of later mixes. Up to 2,000 video IDs per account are kept in Firefox for up to a year. Turn this off or clear the list under **Filters and blocked**. Right-clicking and choosing "Open in New Tab" is not detected.
 
 ### Hiding what you don't want
 
-Use the **⋮** button on a video to hide it, never show its channel, or block a word or phrase. Blocks apply to every source and category. Manage the lists under **Filters and blocked** in the popup.
+Use the **⋮** button on a video to hide it, never show its channel, or block a word or phrase. Blocks apply to every source. Manage the lists under **Filters and blocked** in the popup.
 
 - Blocked words match whole words in titles, in any letter case: "art" does not block "party".
 - Channels are matched by channel ID when YouTube provides one, and by name otherwise. Blocks made before version 1.7 use the name.
 - A length limit also hides livestreams. Videos whose length YouTube does not provide are still shown.
 - Up to 500 channels, 100 words and the 1,000 most recently hidden videos are kept. **Reset feed settings** does not clear these lists.
 
-### Categories and interests
+### Interests
 
-- **Category chips** above the feed open a discovery-only feed for one topic. **All** returns to your weighted mix. Music keeps only results that look like songs, so it may show fewer videos.
-- **Discovery interests** in the popup steer the Discovery portion of **All**. With none selected, discovery stays broad.
-- **Custom categories** are added in the popup. Their names are sent to YouTube as search terms, so avoid sensitive personal information.
+Choose interests under **Discovery interests** in the popup. They steer the Discovery part of your feed, and changing them requests nothing until you choose **Fresh feed** or **Load more**.
+
+- With none selected, discovery stays broad.
+- **Your own interests** are sent to YouTube as search terms, so avoid sensitive personal information.
+- Music keeps only results that look like songs, so it may add fewer videos.
 - **Unexpected discovery searches** sets how often to look beyond your interests and liked topics (20% by default). About half of these stay close to what you like.
+- Topics you refused are never searched. If every topic of an interest is refused, another interest is used. If nothing is left, Discovery stays empty and Mix Feed tells you why.
 
 ## Privacy
 
@@ -156,32 +154,45 @@ youtube-mix-feed/
 ├── docs/                # Upgrade plan and architecture
 ├── tests/               # Regression tests and manifest validation
 ├── .github/workflows/   # Continuous integration
+├── .vscode/             # Firefox debugging and recommended extensions
+├── eslint.config.js     # Linting rules
+├── package.json         # Development commands
 ├── CHANGELOG.md
 └── README.md
 ```
 
-### Run checks
+### Set up
 
-Use Node.js 24 (matching CI). From the repository root:
-
-```bash
-node --test tests/*.test.js
-node tests/validate-manifest.js
-```
-
-Optional Firefox extension linting (requires `web-ext`, available through npm):
+Install [Node.js](https://nodejs.org/) 24 or newer, then the development tools. They are not part of the extension.
 
 ```bash
-npx web-ext lint --source-dir extension
+npm ci
 ```
 
-GitHub Actions runs JavaScript syntax checks, regression tests and manifest reference validation on pushes and pull requests. These checks do not replace manual testing in Firefox against live YouTube.
+| Command | What it does |
+| --- | --- |
+| `npm run check` | Runs every check below |
+| `npm run lint` | ESLint |
+| `npm run format:check` | Prettier, for new files only |
+| `npm test` | Regression tests |
+| `npm run validate` | Checks that files named in the manifest exist |
+| `npm run lint:firefox` | Mozilla's add-on linter |
+| `npm start` | Opens YouTube in a separate, temporary Firefox profile with the extension, and reloads it when files change |
+| `npm run build` | Packages the extension into `web-ext-artifacts/` |
+
+Files that existed before Prettier was added are listed in `.prettierignore`, so they keep their layout.
+
+### Debug in VS Code
+
+Install the recommended extensions when VS Code offers them. Then open **Run and Debug**, choose **Debug Mix Feed in Firefox** and press F5. Breakpoints work in all files under `extension/`.
+
+GitHub Actions runs the same checks on pushes and pull requests. The tests use recorded responses and never contact YouTube, so they do not replace manual testing in Firefox against live YouTube.
 
 ## Known limitations
 
 - Discovery uses YouTube search results rather than uniformly sampling all YouTube videos.
 - YouTube's internal page formats may change and break parsing.
-- Subscription-only feeds are finite until refreshed.
+- Subscription-only feeds end when every recent upload has been shown, until new ones appear.
 - Accounts are recognized only by profile picture. Two accounts with the same picture share preferences.
 - "Not interested" covers topics Mix Feed searched for. It cannot know the topic of subscription or similar videos, so it only lowers those whose title names the topic.
 - YouTube may still limit requests, for example after heavy use by other programs or people on the same connection. See [When Mix Feed pauses](#when-mix-feed-pauses).

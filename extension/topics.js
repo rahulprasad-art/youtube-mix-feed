@@ -194,9 +194,11 @@
    * Lasting preferences shift the odds: topics the user never wants are not
    * searched, disliked ones rarely, and liked ones more often but never for most
    * searches. "surprisePct" always stays reserved for something else, half of it
-   * close to what the user likes and half anywhere. */
+   * close to what the user likes and half anywhere.
+   * Returns null when everything that could be searched now is blocked. A blocked
+   * topic is never searched instead. */
   const LIKED = 0.15, LIKED_SHARE = 0.35, LEARNED_SHARE = 0.5, COOLDOWN = 3;
-  function planSearch({category = 'All', interests = [], customCategories = [], surprisePct = 20, taste = null}, history, rng = Math.random) {
+  function planSearch({interests = [], customCategories = [], surprisePct = 20, taste = null}, history, rng = Math.random) {
     const order = new Map([...history].map((query, i) => [query, i]));
     const queryUse = query => order.get(query) ?? -1;
     const topicUse = topic => Math.max(...topic.queries.map(queryUse));
@@ -208,7 +210,7 @@
 
     // Topics learned from feedback, if their category still exists.
     const known = new Set([...CATEGORIES, BROAD, ...customCategories]);
-    const liked = !taste || category !== 'All' ? [] : taste.topics.filter(x => x.score > LIKED && known.has(categoryOf(x.topic))).map(x => {
+    const liked = !taste ? [] : taste.topics.filter(x => x.score > LIKED && known.has(categoryOf(x.topic))).map(x => {
       const name = categoryOf(x.topic), topic = open(name).find(t => name + '/' + t.name === x.topic);
       return topic && {name, topic};
     }).filter(Boolean);
@@ -219,37 +221,35 @@
       return {query, topic: name + '/' + topic.name, category: name, interest, reason, near};
     };
 
+    // Only places with at least one topic the user still allows.
+    const eligible = name => open(name).length > 0;
+    const everything = [...CATEGORIES, BROAD].filter(eligible), personal = interests.length > 0;
     let choices, interest = '', reason = 'search', near = '';
-    if (category !== 'All' && category !== 'Discovery') choices = [category];
-    else {
-      const everything = [...CATEGORIES, BROAD].filter(name => open(name).length);
-      const personal = category === 'All' && interests.length > 0;
-      const surprise = (personal || liked.length > 0) && rng() * 100 < surprisePct;
-      if (liked.length && !surprise) {
-        // Without chosen interests, trust grows with the number of liked topics.
-        const share = personal ? LIKED_SHARE : Math.min(LEARNED_SHARE, 0.2 * liked.length), ready = liked.filter(x => rested(x.name, x.topic));
-        if (ready.length && rng() < share) {
-          const {name, topic} = leastRecent(ready, x => topicUse({queries: deeper(x.name, x.topic)}), rng);
-          return finish(name, topic, 'liked');
-        }
-      }
-      if (personal && !surprise) choices = interests;
-      else {
-        const anchors = [...new Set([...interests, ...liked.map(x => x.name)])];
-        const adjacent = !surprise ? [] : anchors.flatMap(a => (ADJACENT[a] || []).filter(name => !anchors.includes(name) && everything.includes(name)).map(name => ({name, near: a})));
-        if (adjacent.length && rng() < 0.5) {
-          const pick = leastRecent(adjacent, x => categoryUse(x.name), rng);
-          choices = [pick.name]; reason = 'adjacent'; near = pick.near;
-        } else {
-          const rest = personal ? everything.filter(name => !interests.includes(name)) : everything;
-          choices = rest.length ? rest : [...CATEGORIES, BROAD];
-        }
+    const surprise = (personal || liked.length > 0) && rng() * 100 < surprisePct;
+    if (liked.length && !surprise) {
+      // Without chosen interests, trust grows with the number of liked topics.
+      const share = personal ? LIKED_SHARE : Math.min(LEARNED_SHARE, 0.2 * liked.length), ready = liked.filter(x => rested(x.name, x.topic));
+      if (ready.length && rng() < share) {
+        const {name, topic} = leastRecent(ready, x => topicUse({queries: deeper(x.name, x.topic)}), rng);
+        return finish(name, topic, 'liked');
       }
     }
+    if (personal && !surprise) { choices = interests.filter(eligible); reason = 'interest'; }
+    else {
+      const anchors = [...new Set([...interests, ...liked.map(x => x.name)])];
+      const adjacent = !surprise ? [] : anchors.flatMap(a => (ADJACENT[a] || []).filter(name => !anchors.includes(name) && everything.includes(name)).map(name => ({name, near: a})));
+      if (adjacent.length && rng() < 0.5) {
+        const pick = leastRecent(adjacent, x => categoryUse(x.name), rng);
+        choices = [pick.name]; reason = 'adjacent'; near = pick.near;
+      } else {
+        const rest = everything.filter(name => !interests.includes(name));
+        choices = rest.length ? rest : everything;
+      }
+    }
+    if (!choices.length) return null;
     const chosen = leastRecent(choices, categoryUse, rng);
-    if (choices === interests) { interest = chosen; reason = 'interest'; }
+    if (reason === 'interest') interest = chosen;
     let topics = open(chosen);
-    if (!topics.length) topics = subtopics(chosen);
     // The more a topic is disliked, the more often it is passed over.
     const welcome = topics.filter(topic => { const n = opinion(chosen, topic); return n >= 0 || rng() >= -1.2 * n; });
     if (welcome.length) topics = welcome;

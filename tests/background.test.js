@@ -19,7 +19,7 @@ test('broker ignores messages from other origins or frames',()=>{const f=fixture
 const avatar='avatar:'+'a'.repeat(64), otherAvatar='avatar:'+'b'.repeat(64);
 const view=(id='view-1')=>({id,key:E.viewKey({...E.DEFAULTS,enabled:true}),time:Date.now(),items:[{...video,src:'subs'}],position:{anchor:video.id,offset:12,y:300}});
 test('ordered feed snapshot and scroll survive a document claim',async()=>{const f=fixture();await f.send('claim','first',1,{},false,avatar);await f.send('save','first',1,{view:view()},false,avatar);assert((await f.send('position','first',1,{},false,avatar,{viewId:'view-1',position:{anchor:video.id,offset:42,y:800}})).ok);const r=await f.send('claim','second',1,{},false,avatar);assert.equal(r.state.view.items[0].id,video.id);assert.equal(r.state.view.position.y,800);});
-test('account hint change clears previous view, cache and cooldowns',async()=>{const f=fixture();await f.send('claim','first',1,{},false,avatar);await f.send('save','first',1,{view:view(),cache:{subs:{time:Date.now(),items:[video]}},refreshAt:Date.now()},false,avatar);const r=await f.send('claim','second',1,{},false,otherAvatar);assert.equal(r.state.view,null);assert.deepEqual(r.state.cache,{});assert.equal(r.state.refreshAt,0);assert.equal((await f.send('save','first',1,{view:view()},false,avatar)).ok,false);});
+test('account hint change clears previous view, cache and cooldowns',async()=>{const f=fixture();await f.send('claim','first',1,{},false,avatar);await f.send('save','first',1,{view:view(),cache:{subs:{time:Date.now(),items:[video]}},moreAt:Date.now()},false,avatar);const r=await f.send('claim','second',1,{},false,otherAvatar);assert.equal(r.state.view,null);assert.deepEqual(r.state.cache,{});assert.equal(r.state.moreAt,0);assert.equal((await f.send('save','first',1,{view:view()},false,avatar)).ok,false);});
 test('unknown account documents never share state',async()=>{const f=fixture(),a='unknown:11111111-1111-4111-8111-111111111111',b='unknown:22222222-2222-4222-8222-222222222222';await f.send('claim','first',1,{},false,a);await f.send('save','first',1,{view:view()},false,a);assert.equal((await f.send('claim','second',1,{},false,b)).state.view,null);});
 test('old view position updates cannot modify a replacement view',async()=>{const f=fixture();await f.send('claim','first');await f.send('save','first',1,{view:view('new')});assert.equal((await f.send('position','first',1,{},false,'guest',{viewId:'old',position:{y:1000}})).ok,false);assert.equal((await f.send('claim','next')).state.view.position.y,300);});
 test('view from old settings is discarded, cached pools survive',async()=>{const f=fixture();await f.send('claim','first');await f.send('save','first',1,{view:view(),cache:{subs:{time:Date.now(),items:[video]}}});f.config.total=32;const r=await f.send('claim','next');assert.equal(r.state.view,null);assert(r.state.cache.subs);});
@@ -28,10 +28,10 @@ test('account reset clears state and invalidates previous owner',async()=>{const
 test('a slow tab does not block another tab, but disable waits and purges both',async()=>{let release,entered;const gate=new Promise(r=>release=r),started=new Promise(r=>entered=r);let once=true;const f=fixture(async key=>{if(key==='mixfeed:tab:1'&&once){once=false;entered();await gate;}});const first=f.send('claim','a',1);await started;const other=await f.send('claim','b',2);assert(other.ok);f.config.enabled=false;const purge=f.onChange({enabled:{oldValue:true,newValue:false}},'local');const later=f.send('claim','c',2);release();await first;await purge;assert.equal((await later).ok,false);assert.deepEqual(Object.keys(f.data),[]);});
 
 test('unknown claim, save, position and reset leave the known account record untouched',async()=>{
-  const f=fixture(),unknown='unknown:11111111-1111-4111-8111-111111111111';await f.send('claim','first',1,{},false,avatar);await f.send('save','first',1,{view:view(),cache:{subs:{time:Date.now(),items:[video]}},recent:[[video.id,Date.now()]],refreshAt:Date.now()},false,avatar);
+  const f=fixture(),unknown='unknown:11111111-1111-4111-8111-111111111111';await f.send('claim','first',1,{},false,avatar);await f.send('save','first',1,{view:view(),cache:{subs:{time:Date.now(),items:[video]}},recent:[[video.id,Date.now()]],moreAt:Date.now()},false,avatar);
   const before=structuredClone(f.data);const r=await f.send('claim','unknown',1,{},false,unknown);assert(r.ok&&r.transient);assert.equal(r.state.view,null);assert.deepEqual(r.state.cache,{});
   await f.send('save','unknown',1,{view:view('bad')},false,unknown);await f.send('position','unknown',1,{},false,unknown,{viewId:'view-1',position:{y:999}});await f.send('reset','unknown',1,{},false,unknown);assert.deepEqual(f.data,before);
-  const restored=await f.send('claim','next',1,{},false,avatar);assert.equal(restored.state.view.id,'view-1');assert(restored.state.cache.subs);assert.equal(restored.state.recent.length,1);assert(restored.state.refreshAt>0);
+  const restored=await f.send('claim','next',1,{},false,avatar);assert.equal(restored.state.view.id,'view-1');assert(restored.state.cache.subs);assert.equal(restored.state.recent.length,1);assert(restored.state.moreAt>0);
 });
 // --- Lasting preferences and memory, one profile per account ---------------
 const page={id:'test',tab:{id:1},frameId:0,url:'https://www.youtube.com/'},popup={id:'test',url:'moz-extension://x/popup.html'};
@@ -92,12 +92,22 @@ test('upgrading keeps every existing setting, list and consent choice',async()=>
   assert(!E.allowFilter(s)({id:'bbbbbbbbbbb',title:'x'}),'videos opened before the upgrade are still skipped');assert.equal((await claim(f,avatar)).profile.memory.opened.length,0,'and are not copied into an account');
   f.config.schemaVersion=99;f.install();await new Promise(r=>setTimeout(r,5));assert.equal(f.config.schemaVersion,99);
 });
+test('upgrading turns saved category feeds of open tabs into the single feed, and keeps the rest',async()=>{
+  const f=fixture(),now=Date.now(),entry=id=>({time:now,items:[{...video,id}]}),pool={subs:entry('aaaaaaaaaaa'),'random:mix:x':entry('bbbbbbbbbbb'),'random:category:Gaming':entry('ccccccccccc')};
+  f.config.schemaVersion=2;f.config.customCategories=['Cars'];f.config.interests=['Cars'];await claim(f,avatar);await like(f,avatar);const kept=JSON.stringify([f.config.interests,f.config.customCategories,f.config[profiles(f)[0]]]);
+  const tabState=(category,key)=>({owner:'o',account:avatar,useHistory:false,state:{category,like:null,refreshAt:now,recent:[[video.id,now]],view:{...view(),key}}}),key=view().key;
+  Object.assign(f.data,{'mixfeed:tab:1':tabState('All',key+'|random:mix:x'),'mixfeed:tab:2':tabState('Gaming',key+'|random:category:Gaming'),['mixfeed:pool:'+avatar]:{useHistory:false,time:now,cache:pool,topics:['q'],seeds:[],likedSeeds:[]}});
+  f.install();const first=await claim(f,avatar,'n',1);assert.equal(f.config.schemaVersion,3);assert(!/category|refreshAt|random:/.test(JSON.stringify(f.data)));const once=structuredClone(f.data);
+  assert.equal(first.state.view.id,'view-1');assert.equal(first.state.cache.random.items[0].id,'bbbbbbbbbbb');assert.equal(first.state.cache.subs.items[0].id,'aaaaaaaaaaa');assert.deepEqual([...first.state.topics],['q']);assert.equal(first.state.recent.length,1);
+  const second=await claim(f,avatar,'m',2);assert.equal(second.state.view,null);assert.equal(JSON.stringify([f.config.interests,f.config.customCategories,f.config[profiles(f)[0]]]),kept);
+  f.install();await new Promise(r=>setTimeout(r,5));assert.deepEqual(f.data['mixfeed:tab:1'],once['mixfeed:tab:1']);
+});
 test('turning Mix Feed off keeps preferences',async()=>{
   const f=fixture();await claim(f,avatar);await like(f,avatar);f.config.enabled=false;await f.onChange({enabled:{oldValue:true,newValue:false}},'local');assert.equal(Object.keys(f.data).length,0);assert.equal(profiles(f).length,1);
 });
 
 // --- Shared requests and saved videos -----------------------------------------
-const N=require('../extension/network'),tab=n=>({...page,tab:{id:n}});
+const tab=n=>({...page,tab:{id:n}});
 test('one budget and one cooldown cover all tabs, and survive a restart',async()=>{
   const f=fixture(),permit=(n,background=false)=>ask(f,{type:'permit',background},tab(n));
   const answers=await Promise.all(Array.from({length:14},(_,i)=>permit(1+i%4)));assert.equal(answers.filter(x=>x.ok).length,10);assert.equal(answers.at(-1).reason,'budget');

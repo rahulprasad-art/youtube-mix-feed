@@ -9,15 +9,16 @@ Each phase is finished and checked before the next one starts.
 | 1 | Ranking, subtopics, diversity, duplicate prevention | Done in 1.6.0 |
 | 2 | Lasting feedback, topic and creator preferences, recommendation memory, adjacent discovery | Done in 1.7.0 |
 | 2b | Request budget, cooldowns, empty and paused states | Done in 1.7.1 |
-| 3 | Presets, navigation, Fresh feed, cards, homepage filters | Next |
-| 4 | Popup redesign, preference and category management, onboarding | Planned |
+| 2c | One homepage, Fresh feed, no loading in advance | Done in 1.8.0 |
+| 3 | Presets, cards, homepage filters | Next |
+| 4 | Popup redesign, preference and interest management, onboarding | Planned |
 | 5 | Profiling, Firefox compatibility, accessibility, privacy review | Planned |
 
 ## How the code is divided
 
 | Concern | Where | Notes |
 | --- | --- | --- |
-| Topic catalogue, search planning | `extension/topics.js` | `planSearch()` rotates categories, subtopics and searches |
+| Topic catalogue, search planning | `extension/topics.js` | `planSearch()` rotates interests, subtopics and searches, and returns `null` when all are blocked |
 | Scoring, diversity, ordering | `extension/ranking.js` | `WEIGHTS`, `DIVERSITY`, `score()`, `compose()`, `arrange()` |
 | Feedback records, taste, memory | `extension/preferences.js` | `change()`, `taste()`, `addShown()`, `shownWithin()` |
 | Request budget, cooldowns, limit detection | `extension/network.js` | `permit()`, `onLimit()`, `isChallenge()`, `retryAfterMs()` |
@@ -25,7 +26,7 @@ Each phase is finished and checked before the next one starts.
 | Page parsing, requests, rendering | `extension/content.js` | `parseRenderer()`, `fill()`, `card()` |
 | Per-tab session state, pools shared by tabs | `extension/background.js` | `claim`, `save`, `position`, `reset` |
 | Permission for every request | `extension/background.js` | `permit`, `network` |
-| Per-account profiles, upgrade step | `extension/background.js` | `feedback`, `shown`, `opened`, and the popup's `profiles`, `edit`, `forget`, `delete`, `adopt` |
+| Per-account profiles, versioned upgrade | `extension/background.js` | `feedback`, `shown`, `opened`, and the popup's `profiles`, `edit`, `forget`, `delete`, `adopt` |
 
 `topics.js`, `ranking.js`, `preferences.js`, `network.js` and `engine.js` use no DOM, network or storage, and run directly in the tests.
 
@@ -71,10 +72,30 @@ Requests on a local stand-in for YouTube, with default settings. The counts were
 | Click through five topics quickly | 20 | 2 |
 | Open one more topic | 4 | 1–2 |
 
+## Phase 2c: one homepage
+
+- **One feed.** There are no category feeds, temporary feeds or caches for each category. Three pools remain for each account: subscriptions, similar videos and discovery.
+- **Interests are input, not places.** They change the next search and the ranking. They never start a load.
+- **Fresh feed and Load more share one path** (`extend()` in `fill()`): saved unseen videos first, then one page at a time until two thirds of a batch is ready. Fresh feed keeps the old feed if less than a third is available.
+- **No permission, no request.** If the background script does not answer, a tab asks once more, then uses saved videos for 15 seconds before it may ask again. Tabs never decide alone.
+- **Loading in advance is off.** The hidden setting `prepareAhead` turns it on for testing. Turn it on by default only after request volume has been checked on live YouTube.
+- **Upgrade.** Category feeds were only ever kept in session memory. Schema version 3 removes them there, keeps videos found for the mixed feed, and rewrites no lasting setting.
+
+Requests on the local stand-in, in one run of the same steps:
+
+| Journey | 1.7.1 | 1.8.0 |
+| --- | ---: | ---: |
+| Open the homepage | 3 | 3 |
+| Reload, return from a video, or open a second tab | 0 | 0 |
+| Three times Refresh, now Fresh feed | 6 | 1 |
+| Then three times Load more | 0 | 3 |
+| Total | 9 | 7 |
+
+Refresh used to collect extra pages that Load more then used. Load more now asks for them when they are needed, which takes about a second on the stand-in.
+
 ## Phases 3 to 5: plan
 
 - **Presets** write the existing source weights and do not add a second engine.
-- **Fresh feed** merges the `shuffle` and `refresh` modes of `fill()`: unseen cached videos first, then new requests within the cooldown.
 - **Avatars and sharper thumbnails** use only addresses found in YouTube's own data, with no extra request per card.
 - **Language and date filters** keep videos whose values are unknown.
 

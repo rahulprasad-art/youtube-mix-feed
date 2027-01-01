@@ -1,4 +1,4 @@
-const test=require('node:test');const assert=require('node:assert/strict');const E=require('../extension/engine');
+const test=require('node:test');const assert=require('node:assert/strict');const E=require('../extension/engine'),P=require('../extension/preferences');
 const v=(i,channel='c'+i)=>({id:String(i).padStart(11,'0'),title:'Video '+i,channel});
 const pool=(start,n)=>Array.from({length:n},(_,i)=>v(start+i));
 const src={subs:pool(1,50),similar:pool(100,50),random:pool(200,50),history:[]};
@@ -20,7 +20,7 @@ test('subscription picks stay in newest band if enough recent uploads',()=>{cons
 test('fresh alternate sources beat repeated videos even if quotas are missed',()=>{const s={...base,total:8,subsPct:50,similarPct:50,randomPct:0};const r=E.mix({subs:pool(1,4),similar:pool(100,20)},s,new Set(),new Set(pool(1,4).map(x=>x.id)));assert.equal(r.counts.similar,8);assert.equal(r.counts.subs,0);});
 test('strict fresh mode allows a partial result',()=>{const r=E.mix({subs:[v(1)]},{...base,subsPct:100,similarPct:0,randomPct:0},new Set(),new Set([v(1).id]),Math.random,{allowRecent:false});assert.equal(r.items.length,0);});
 test('new lockup duration badge extracted without matching unrelated metadata',()=>{assert.equal(E.thumbnailDuration({thumbnail:{badges:[{thumbnailBadgeViewModel:{text:' 1:02:03 '}}]},text:'9:59'}),'1:02:03');assert.equal(E.thumbnailDuration({thumbnail:{text:'3:22'},badge:{text:'99:99'}}),'');assert.equal(E.thumbnailDuration({badge:{text:{content:'LIVE'}}}),'LIVE');});
-test('lists expire sooner than search results, and empty results soonest',()=>{const now=1e9;for(const [key,ttl] of [['subs',E.TTL],['history',E.TTL],['similar',E.POOL_TTL],['random:category:x',E.POOL_TTL]]){assert(E.cacheFresh({time:now-ttl+1,items:[v(1)]},key,now),key);assert(!E.cacheFresh({time:now-ttl,items:[v(1)]},key,now),key);assert(!E.cacheFresh({time:now-E.EMPTY_TTL,items:[]},key,now));}});
+test('lists expire sooner than search results, and empty results soonest',()=>{const now=1e9;for(const [key,ttl] of [['subs',E.TTL],['history',E.TTL],['similar',E.POOL_TTL],['random',E.POOL_TTL]]){assert(E.cacheFresh({time:now-ttl+1,items:[v(1)]},key,now),key);assert(!E.cacheFresh({time:now-ttl,items:[v(1)]},key,now),key);assert(!E.cacheFresh({time:now-E.EMPTY_TTL,items:[]},key,now));}});
 test('session state prunes expired cache and recent IDs and strips raw history metadata',()=>{const now=5000000;const state=E.cleanState({cache:{subs:{time:now-E.TTL,items:[v(1)]},history:{time:now-1,items:[v(2)]}},recent:[[v(1).id,now-E.RECENT_TTL],[v(2).id,now-1]],seeds:[v(2).id,v(3).id]},now,true);assert.equal(state.cache.subs,undefined);assert.deepEqual(state.cache.history.items,[{id:v(2).id}]);assert.deepEqual(state.recent,[[v(2).id,now-1]]);assert.deepEqual(state.seeds,[v(2).id]);assert.equal(E.cleanState(state,now,false).cache.history,undefined);});
 test('session snapshot has bounded pools and recent IDs',()=>{const now=5000000;const state=E.cleanState({cache:{subs:{time:now,items:pool(1,200)}},recent:pool(1,600).map(x=>[x.id,now])},now);assert.equal(state.cache.subs.items.length,160);assert.equal(state.recent.length,500);});
 
@@ -36,20 +36,19 @@ test('custom categories are trimmed, unique and bounded',()=>{
   assert.equal(E.customCategories(Array.from({length:12},(_,i)=>'Topic '+i)).length,E.MAX_CUSTOM);assert.equal(E.MAX_CUSTOM,8);
   assert.deepEqual(E.customCategories('Cars'),[]);
 });
-test('category settings use discovery only and unknown names fall back to All',()=>{
-  const raw={subsPct:50,similarPct:30,randomPct:20,customCategories:['Cars']};
-  for(const name of ['Discovery','Gaming','Cars']){const s=E.categorySettings(raw,name);assert.equal(s.category,name);assert.deepEqual(E.weights(s),{subs:0,similar:0,random:100});}
-  const all=E.categorySettings(raw,'Removed');assert.equal(all.category,'All');assert.deepEqual(E.weights(all),{subs:50,similar:30,random:20});
+test('interests change what is searched for, not the feed or its saved videos',()=>{
+  const s={...base,enabled:true,interests:['Gaming'],customCategories:['Cars']};assert.equal(E.viewKey(s),E.viewKey(base));assert.deepEqual(E.neededSources(s),E.neededSources(base));assert.deepEqual(E.weights(s),E.weights(base));
+  for(const k of ['categories','categoryName','categorySettings','discoveryScope','scopedCache','likeSeed'])assert(!(k in E),k);assert(!('category' in E.cleanState({category:'Gaming',like:{id:v(1).id}})));
 });
-test('categories keep separate discovery pools but share the other sources',()=>{
-  const cache=new Map(),gaming=E.scopedCache(cache,E.categorySettings({},'Gaming')),science=E.scopedCache(cache,E.categorySettings({},'Science'));
-  gaming.set('random','games');gaming.set('subs','shared');
-  assert.equal(gaming.get('random'),'games');assert.equal(science.get('random'),undefined);assert.equal(science.get('subs'),'shared');assert.equal(cache.has('random'),false);
-});
-test('saved state keeps only the eight newest category pools',()=>{
-  const now=1e9,names=E.BUILTIN_CATEGORIES.slice(0,10),scope=n=>E.discoveryScope(E.categorySettings({},n)),cache={};
-  names.forEach((n,i)=>{cache[scope(n)]={time:now-1000*(i+1),items:[{id:String(i).padStart(11,'0'),title:n}]};});
-  assert.deepEqual(Object.keys(E.cleanState({cache},now).cache).sort(),names.slice(0,8).map(scope).sort());
+test('session records with category feeds become one feed, once',()=>{
+  const now=Date.now(),entry=(items,time)=>({time,items}),view={id:'a',key:'40:35:25:24:0|random:mix:abc',time:now,items:[{...v(1),src:'subs'}],position:{y:5}};
+  const old={cache:{subs:entry(pool(1,5),now),similar:entry(pool(20,5),now),random:entry(pool(40,5),now-10),'random:mix:old':entry(pool(50,5),now-20),'random:mix:abc':entry(pool(60,5),now-5),'random:category:Gaming':entry(pool(70,5),now),['similar:like:'+v(9).id]:entry(pool(80,5),now)},category:'All',like:{id:v(9).id,title:'x'},refreshAt:now,topics:['q'],moreAt:now,view};
+  const next=E.migrateSession(old);assert.deepEqual(Object.keys(next.cache).sort(),['random','similar','subs']);assert.deepEqual(next.cache.random.items.map(x=>x.id),[...pool(60,5),...pool(40,5)].map(x=>x.id));
+  assert(!('category' in next)&&!('like' in next)&&!('refreshAt' in next));assert.deepEqual(next.topics,['q']);assert(E.viewMatches(E.cleanView(next.view,now),{...base,enabled:true},now));
+  assert.deepEqual(E.migrateSession(next),next,'running it again changes nothing');
+  assert.equal(E.migrateSession({...old,category:'Gaming'}).view,null,'a feed of one category is not restored');assert.deepEqual(E.migrateSession(undefined),{cache:{}});
+  // Even without the migration, old keys are never read.
+  assert.deepEqual(Object.keys(E.cleanState(old,now).cache).sort(),['random','similar','subs']);assert.equal(E.cleanState(old,now).view,null);
 });
 test('music filter accepts recognizable songs and rejects filler',()=>{
   for(const v of [{title:'Artist - Song (Official Music Video)',duration:'3:40'},{title:'Song (Official Audio)'},{title:'Song',channel:'Artist - Topic'},{title:'Song',channel:'ArtistVEVO'},{title:'Song (Official Audio)',duration:'20:00'}])assert.equal(E.isSong(v),true,v.title);
@@ -78,7 +77,7 @@ test('length filter bounds are inclusive, drop livestreams and keep unknown leng
   assert.equal(E.settings({minMinutes:20,maxMinutes:10}).maxMinutes,0);
 });
 test('length limits are part of the saved feed key; default keys are unchanged',()=>{
-  assert.equal(E.viewKey(base),'40:35:25:24:0');const s=E.categorySettings({...base,enabled:true,minMinutes:5},'Gaming'),now=Date.now();
+  assert.equal(E.viewKey(base),'40:35:25:24:0');const s={...base,enabled:true,minMinutes:5},now=Date.now();
   const view=E.cleanView({id:'x',key:E.viewKey(s),time:now,items:[{...v(1),src:'random'}]},now);
   assert(E.viewMatches(view,s,now));assert(!E.viewMatches(view,{...s,minMinutes:10},now));
 });
@@ -88,25 +87,23 @@ test('opened videos are skipped by default, optional, validated and bounded',()=
   const many=E.settings({openedVideos:['bad',...pool(1,E.MAX_OPENED+3).map(x=>x.id)]}).openedVideos;assert.equal(many.length,E.MAX_OPENED);assert.equal(many.at(-1),v(E.MAX_OPENED+3).id);
   assert.equal(E.blockFilter(E.settings({openedVideos:[v(1).id]}))(v(1)),false);
 });
-test('More like this needs only related videos and keeps its own pool',()=>{
-  const s=E.categorySettings({...base,customCategories:['like:'+v(9).id]},'like:'+v(9).id);
-  assert.deepEqual(E.weights(s),{subs:0,similar:100,random:0});assert.deepEqual(E.neededSources(s),['similar']);assert.deepEqual(s.customCategories,[]);
-  const cache=new Map();E.scopedCache(cache,s).set('similar',{time:5,items:[v(1)]});assert.equal(cache.has('similar'),false);
-  assert.equal(Object.keys(E.cleanState({cache:Object.fromEntries(cache)},6).cache).length,1);
-  assert.equal(E.categorySettings(base,'like:bad').category,'All');
+test('the video liked last is the next starting point for related videos, and is used once',async()=>{
+  const now=Date.now(),liked=(prefs,n,at)=>P.change(prefs,{kind:'rate',value:1,item:v(n),at},now),taste=P.taste(liked(liked(undefined,8,now-5000),9,now-1000),now),s={...E.settings({...base,subsPct:0,randomPct:0,similarPct:100}),taste},visited=[],likedSeeds=new Set();
+  const run=()=>E.acquireSources(s,{cache:new Map([['subs',{time:Date.now(),items:pool(1000,40)}]]),recent:new Map(),seedHistory:new Set(),likedSeeds,signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>assert.fail('the list is saved'),readRelated:async id=>{visited.push(id);return pool(visited.length*100,30);},nextSearch:()=>assert.fail('no search'),limited:()=>false},{extend:true,targets:['similar'],most:1,satisfied:()=>false});
+  const {out}=await run();assert.deepEqual(visited,[v(9).id]);assert.match(out.similar[0].why,/^Because you liked “Video 9”$/);await run();assert.notEqual(visited[1],v(9).id);
 });
-test('More like this widens through related videos without showing the original',async()=>{
-  const s=E.categorySettings({...base,total:24},'like:'+v(9).id),visited=[];
-  const {out}=await E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>assert.fail('no other source'),readRelated:async id=>{visited.push(id);return [v(9),...pool(visited.length*20,10)];},nextSearch:()=>assert.fail('no search'),limited:()=>false});
-  assert.equal(visited[0],v(9).id);assert(visited.length>1);assert(!out.similar.some(x=>x.id===v(9).id));assert.match(out.similar.at(-1).why+out.similar[0].why,/Because of “Video \d+”/);
+test('when nothing may be searched, no request is sent and the reason is reported',async()=>{
+  const s=E.settings({...base,subsPct:0,similarPct:0,randomPct:100});let asked=0;
+  const {out,warnings}=await E.acquireSources(s,{cache:new Map(),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>assert.fail('no request'),readRelated:()=>assert.fail('no request'),nextSearch:()=>{asked++;return null;},limited:()=>false});
+  assert.equal(asked,1);assert.deepEqual(out.random,[]);assert.deepEqual(warnings,[E.ALL_BLOCKED]);
 });
 test('channel IDs come only from valid channel links',()=>{
   const id='UC'+'a'.repeat(22);
   assert.equal(E.findChannelId({runs:[{navigationEndpoint:{browseEndpoint:{browseId:id}}}]}),id);assert.equal(E.findChannelId({browseEndpoint:{browseId:'FEhistory'}}),'');assert.equal(E.channelId('UC"><script>'),'');
 });
 test('a large discovery quota is searched one page at a time, and stops when it has enough topics',async()=>{
-  const s=E.categorySettings(base,'Gaming'),waiting=[];let n=0;
-  const done=E.acquireSources(s,{cache:E.scopedCache(new Map(),s),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>new Promise(r=>{const start=++n*100;waiting.push(()=>r(pool(start,20)));}),readRelated:()=>assert.fail('not needed'),nextSearch:()=>({query:'q'+n,topic:'Gaming/T'+n,category:'Gaming',interest:''}),limited:()=>false});
+  const s=E.settings({...base,subsPct:0,similarPct:0,randomPct:100}),waiting=[];let n=0;
+  const done=E.acquireSources(s,{cache:new Map(),recent:new Map(),seedHistory:new Set(),signal:new AbortController().signal,metrics:{cacheHits:0},read:()=>new Promise(r=>{const start=++n*100;waiting.push(()=>r(pool(start,20)));}),readRelated:()=>assert.fail('not needed'),nextSearch:()=>({query:'q'+n,topic:'Gaming/T'+n,category:'Gaming',interest:''}),limited:()=>false});
   for(let i=0;i<2;i++){await new Promise(r=>setTimeout(r,5));assert.equal(waiting.length,i+1);waiting[i]();}
   const {out}=await done;assert.equal(n,2);assert.equal(out.random.length,40);assert.equal(new Set(out.random.map(x=>x.topic)).size,2);
 });

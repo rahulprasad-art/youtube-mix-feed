@@ -27,7 +27,7 @@
 <div id="otherProfiles" hidden><h2>Other saved accounts</h2><p>Accounts are told apart by profile picture, so a new picture looks like a new account. Nothing is combined unless you choose to.</p><div id="profileList"></div></div>
 </details>
 <details class="discovery-options"><summary>Filters and blocked</summary>
-<p>Use the ⋮ button on a video to find more like it, or to hide it, its channel or a word. These lists are saved only in Firefox and apply to every account.</p>
+<p>Use the ⋮ button on a video to ask for more or less like it, or to hide it, its channel or a word. These lists are saved only in Firefox and apply to every account.</p>
 <div class="length-row"><label for="minMinutes">At least</label><select id="minMinutes"><option value="0">Any length</option><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select></div>
 <div class="length-row"><label for="maxMinutes">At most</label><select id="maxMinutes"><option value="0">Any length</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option></select></div>
 <p>Setting a length also hides livestreams.</p>
@@ -40,11 +40,11 @@
 <h2>Hidden videos</h2><div id="hiddenVideos" class="block-list"></div><button id="unhideAll" type="button">Unhide all videos</button>
 </details>
 <details class="discovery-options"><summary>Discovery interests</summary>
-<p>Select topics for the Discovery portion of All. With none selected, discovery stays broad. Category chips always open a dedicated feed.</p>
+<p>Choose what Discovery searches for. Everything appears in your one feed, and Fresh feed uses your latest choice. With none selected, discovery stays broad.</p>
 <div id="interest-list" class="interest-list"></div>
-<label for="customTopic">Add a custom category</label>
+<label for="customTopic">Add your own interest</label>
 <div class="custom-row"><input id="customTopic" type="text" maxlength="40" placeholder="e.g. Cars" autocomplete="off"><button id="addTopic" type="button">Add</button></div>
-<p>Up to 8 custom categories. Search terms are sent to YouTube; avoid sensitive personal information.</p>
+<p>Up to 8 of your own. Search terms are sent to YouTube; avoid sensitive personal information.</p>
 <label for="surprisePct">Unexpected discovery searches <output id="surpriseValue"></output></label>
 <div class="range"><input id="surprisePct" type="range" min="0" max="100" step="5"></div>
 <p>How often to look beyond the topics you selected or liked. About half of these searches stay close to them. This is not a guaranteed percentage of videos.</p>

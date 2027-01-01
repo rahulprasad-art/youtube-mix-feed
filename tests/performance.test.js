@@ -10,14 +10,14 @@ function fixture(opts={}){
       if(path==='/feed/subscriptions')return opts.subs??pool(1,40);
       if(path==='/feed/history')return pool(900,40);
       return opts.search?opts.search(++searches):pool(300+100*searches++,30);
-    }),readRelated:id=>request('similar',()=>opts.related?opts.related(++related):pool(100+40*related++,30)),
+    }),readRelated:()=>request('similar',()=>opts.related?opts.related(++related):pool(100+40*related++,30)),
     nextSearch:()=>({query:'q'+planned,topic:'Science/T'+planned++,category:'Science',interest:''}),limited:e=>/HTTP (429|403)|limited requests/.test(e.message)};
   return {s,cache,calls,metrics,controller,deps,run:options=>E.acquireSources(s,deps,options),peak:()=>peak};
 }
 test('a cold default feed needs one subscription page, one search and one related page',async()=>{const f=fixture();const {out}=await f.run();assert.deepEqual([...f.calls].sort(),['/feed/subscriptions','random','similar']);assert(f.peak()<=2);assert.deepEqual(E.mix(out,f.s).counts,E.quotas(E.weights(f.s),24));});
 test('history opt-in adds one request; similar waits for seeds',async()=>{const f=fixture({settings:{useHistory:true}});const {out}=await f.run();assert.equal(f.calls.length,4);assert(f.calls.indexOf('similar')>f.calls.indexOf('/feed/history'));assert(out.history.every(x=>Object.keys(x).join()==='id'));assert(f.peak()<=2);});
-test('fresh cache and shuffle do not fetch again',async()=>{const f=fixture();await f.run();f.calls.length=0;await f.run();await f.run({cachedOnly:true});assert.deepEqual(f.calls,[]);assert(f.metrics.cacheHits>=6);});
-test('disabled categories are not fetched',async()=>{const f=fixture({settings:{subsPct:100,similarPct:0,randomPct:0}});await f.run();assert.deepEqual(f.calls,['/feed/subscriptions']);});
+test('fresh saved videos do not fetch again',async()=>{const f=fixture();await f.run();f.calls.length=0;await f.run();await f.run({cachedOnly:true});assert.deepEqual(f.calls,[]);assert(f.metrics.cacheHits>=6);});
+test('disabled sources are not fetched',async()=>{const f=fixture({settings:{subsPct:100,similarPct:0,randomPct:0}});await f.run();assert.deepEqual(f.calls,['/feed/subscriptions']);});
 test('a short source gets one more page; the others are left alone',async()=>{const f=fixture({related:i=>i<2?pool(100,2):pool(150,25)});const {out}=await f.run();assert.equal(f.calls.filter(x=>x==='similar').length,2);assert.equal(f.calls.filter(x=>x==='random').length,1);assert.equal(E.mix(out,f.s).items.length,24);});
 test('a source that stays short is given up after two pages',async()=>{const f=fixture({search:()=>Array.from({length:24},(_,i)=>v(300+i,'one'))});await f.run();assert.equal(f.calls.filter(x=>x==='random').length,2);});
 test('no feed ever asks for more than three pages besides its lists',async()=>{const f=fixture({settings:{useHistory:true},search:()=>[],related:()=>[]});await f.run();assert(f.calls.length<=5);assert(f.calls.filter(x=>!x.startsWith('/')).length<=E.MOST_PAGES);const g=fixture({settings:{subsPct:0},search:()=>[],related:()=>[]});await g.run({extend:true,targets:['random','similar']});assert(g.calls.filter(x=>!x.startsWith('/')).length<=E.MOST_PAGES);});
@@ -26,7 +26,13 @@ test('saved videos are topped up with one page when most have been shown, and ke
   const f=fixture({settings:{subsPct:0,similarPct:0,randomPct:100,total:8}});await f.run();assert.equal(f.calls.length,1);
   f.deps.seen=new Set(f.cache.get('random').items.slice(0,20).map(x=>x.id));const {out}=await f.run();assert.equal(f.calls.length,2);assert.equal(out.random.length,48);assert(!f.deps.seen.has(out.random[0].id));
 });
-test('Refresh adds one page per source and keeps a recent subscription list',async()=>{const f=fixture();await f.run();f.calls.length=0;await f.run({refresh:true});assert.deepEqual([...f.calls].sort(),['random','similar']);f.cache.get('subs').time-=E.REFRESH_TTL+1;f.calls.length=0;await f.run({refresh:true});assert.deepEqual([...f.calls].sort(),['/feed/subscriptions','random','similar']);});
+test('Fresh feed asks for one page at a time, and renews a subscription list only if it is used up',async()=>{
+  const targets=['random','similar','subs'];
+  for(const [age,expected] of [[0,['random']],[E.REFRESH_TTL+1,['/feed/subscriptions','random']]]){
+    const f=fixture();await f.run();f.cache.get('subs').time-=age;f.calls.length=0;let checks=0;await f.run({extend:true,targets,satisfied:()=>checks++>0});assert.deepEqual([...f.calls].sort(),expected);
+  }
+  const f=fixture();await f.run();f.cache.get('subs').time-=E.TTL+1;f.calls.length=0;await f.run({most:0});assert.deepEqual(f.calls,['/feed/subscriptions'],'renewing lists alone');
+});
 test('a larger discovery batch covers two topics, a small one needs a single page',async()=>{for(const [total,n] of [[8,1],[24,2]]){const f=fixture({settings:{subsPct:0,similarPct:0,randomPct:100,total}});await f.run();assert.equal(f.calls.length,n);}});
 test('a limit stops further requests, keeps what arrived and falls back to older saved videos',async()=>{
   const now=Date.now(),f=fixture({search:()=>{throw new Error('HTTP 429');},cache:[['random',{time:now-E.POOL_TTL-1,items:pool(700,20)}]]});const r=await f.run();
